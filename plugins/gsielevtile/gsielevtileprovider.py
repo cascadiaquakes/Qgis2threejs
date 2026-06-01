@@ -18,8 +18,8 @@ from qgis.PyQt.QtCore import QSettings
 from qgis.core import Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsPointXY, QgsRectangle, QgsProject
 
 from .downloader import Downloader
-from Qgis2threejs.geometry import GridGeometry
-from Qgis2threejs.utils import logMessage
+from ...core.geometry import GridGeometry
+from ...utils.logging import logger
 
 TILE_SIZE = 256
 TSIZE1 = 20037508.342789244
@@ -30,6 +30,8 @@ ZMAX = 14
 
 class GSIElevTileProvider:
 
+    CanUseOriginalValues = False
+
     def __init__(self, dest_wkt):
         self.dest_wkt = dest_wkt
 
@@ -37,7 +39,7 @@ class GSIElevTileProvider:
         self.crs3857 = QgsCoordinateReferenceSystem("EPSG:3857")
         self.dest_crs = QgsCoordinateReferenceSystem()
         if not self.dest_crs.createFromWkt(dest_wkt):
-            logMessage("Failed to create CRS from WKT: {0}".format(dest_wkt), error=True)
+            logger.error("Failed to create CRS from WKT: {0}".format(dest_wkt))
         self.transform = QgsCoordinateTransform(self.dest_crs, self.crs3857, QgsProject.instance())
 
         # approximate bbox of this data
@@ -49,6 +51,9 @@ class GSIElevTileProvider:
 
         self.driver = gdal.GetDriverByName("MEM")
         self.last_dataset = None
+
+        self.resampleAlg = gdal.GRA_Bilinear
+        self.nodata = None
 
     def name(self):
         return "GSI Elevation Tile"
@@ -109,7 +114,7 @@ class GSIElevTileProvider:
         warped_ds.SetGeoTransform(geotransform)
 
         # reproject image
-        gdal.ReprojectImage(ds, warped_ds, None, None, gdal.GRA_Bilinear)
+        gdal.ReprojectImage(ds, warped_ds, None, None, self.resampleAlg)
 
         # load values into an array
         band = warped_ds.GetRasterBand(1)
@@ -134,7 +139,7 @@ class GSIElevTileProvider:
 
         # download count limit
         if cols * rows > 128:
-            logMessage("Number of tiles to fetch is too large!")
+            logger.warning("Number of tiles to fetch is too large!")
             width = height = 1
             return self.driver.Create("", width, height, 1, gdal.GDT_Float32, [])
 
@@ -188,3 +193,6 @@ class GSIElevTileProvider:
                 array.fill(NODATA_VALUE)
 
             yield array.tobytes()
+
+    def setResampleAlg(self, _alg):
+        pass

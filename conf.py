@@ -5,28 +5,37 @@
 
 # general
 PLUGIN_NAME = "Qgis2threejs"
-PLUGIN_VERSION = "2.8"
-PLUGIN_VERSION_INT = 20800
+PLUGIN_VERSION = "3.0"
+PLUGIN_VERSION_INT = 30000
+
+# web engine view
+WEBENGINE_INPROCESS_WEBGL_AVAILABLE = False
 
 # vector layer
-FEATURES_PER_BLOCK = 50   # max number of features in a data block
+FEATURES_PER_BLOCK = 500    # max number of features in a data block
 
-# multi-threading
-RUN_CNTLR_IN_BKGND = True    # If True, controller runs in a worker thread
+# threading
+RUN_BLDR_IN_BKGND = True    # If True, builders run in a worker thread
 
 # processing export
 P_OPEN_DIRECTORY = True
 
-# debug
+# debugging and testing
 DEBUG_MODE = 1
-# 0. no debug info
-# 1. JS console, qDebug
-# 2. JS console, qDebug, log file, "debug" element
+
+# DEBUG_MODE values:
+#  0: No debug output
+#  1: Output debug information to log panel and/or JS console
+#  2: Same as 1, plus write debug information to log files
+
+TESTING = False
+
+# help
+HELP_URL_BASE = "https://minorua.github.io/Qgis2threejs/help/"
 
 
+# default export settings
 class DEF_SETS:
-
-    # default export settings
 
     TEMPLATE = "3DViewer.html"
 

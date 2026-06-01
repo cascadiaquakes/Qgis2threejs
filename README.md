@@ -6,10 +6,10 @@ You can build various kinds of 3D objects and generate files for web publishing 
 In addition, you can save the 3D model in glTF format for 3DCG or 3D printing.
 
 
-Document
---------
+Documentation
+-------------
 
-  Online document: https://minorua.github.io/Qgis2threejs/docs/
+  Online documentation: https://minorua.github.io/Qgis2threejs/docs/
 
 
 Browser Support
@@ -36,5 +36,3 @@ This plugin is powered by the following JavaScript libraries and resources:
 * [Font Awesome](https://fontawesome.com/) icons for export based on Mobile template
 
 * Python ported version of [earcut](https://github.com/mapbox/earcut) for Overlay polygon triangulation
-
-* [unfetch](https://github.com/developit/unfetch) fetch polyfill

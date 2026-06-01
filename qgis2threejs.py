@@ -5,20 +5,29 @@
 
 import os
 
-from qgis.PyQt.QtCore import Qt, QSettings
-from qgis.PyQt.QtWidgets import QAction, QActionGroup, QMessageBox
+from qgis.PyQt.QtCore import QSettings
+from qgis.PyQt.QtWidgets import QAction, QActionGroup
 from qgis.PyQt.QtGui import QIcon
-from qgis.core import Qgis, QgsApplication, QgsProject
+from qgis.core import QgsApplication, QgsProject
 
-from .conf import DEBUG_MODE, PLUGIN_NAME
-from .exportsettings import ExportSettings
-from .procprovider import Qgis2threejsProvider
-from .utils import logMessage, pluginDir, removeTemporaryOutputDir, settingsFilePath
-from .q3dwindow import Q3DWindow
-from .q3dview import WEBENGINE_AVAILABLE, WEBKIT_AVAILABLE, WEBVIEWTYPE_NONE, WEBVIEWTYPE_WEBKIT, WEBVIEWTYPE_WEBENGINE, currentWebViewType
+from .utils.logging import configureLoggers
+configureLoggers()
+
+from .conf import DEBUG_MODE, PLUGIN_NAME, WEBENGINE_INPROCESS_WEBGL_AVAILABLE
+from .core.exportsettings import ExportSettings
+from .core.processing.procprovider import Qgis2threejsProvider
+from .gui.webview.const import WebViewType, WebViewMode
+from .gui.webview.webview import WEBENGINE_AVAILABLE
+from .gui.window import Q3DWindow
+from .utils.basic import pluginDir
+from .utils.file import removeTemporaryOutputDir
+from .utils.logging import logger
+from .utils.qgis import settingsFilePath
 
 
 class Qgis2threejs:
+
+    LAST_ACTION = "/Qgis2threejs/lastAction"
 
     def __init__(self, iface):
         self.iface = iface
@@ -27,10 +36,10 @@ class Qgis2threejs:
         self.currentProjectPath = ""
         self.exportSettings = None
         self.liveExporter = None
-        self.previewEnabled = True      # last preview state
+        self.previewEnabled = True
 
     def initGui(self):
-        # add a toolbar button and web menu items
+        # add a toolbar button
         icon = QIcon(pluginDir("Qgis2threejs.png"))
         title = "Qgis2threejs Exporter"
         wnd = self.iface.mainWindow()
@@ -38,37 +47,41 @@ class Qgis2threejs:
 
         self.action = QAction(icon, title, wnd)
         self.action.setObjectName(objName)
-        self.action.triggered.connect(self.openExporter)
+        self.action.triggered.connect(self.openExporterLastAction)
 
         self.iface.addWebToolBarIcon(self.action)
 
+        # web menu items
         self.actionGroup = QActionGroup(wnd)
         self.actionGroup.setObjectName(objName + "Group")
 
-        if Qgis.QGIS_VERSION_INT >= 33600:
-            self.actionWebEng = QAction(icon, title + " (WebEngine)", self.actionGroup)
-            self.actionWebEng.setObjectName(objName + "WebEng")
-            self.actionWebEng.triggered.connect(self.openExporterWebEng)
+        if WEBENGINE_AVAILABLE:
+            if WEBENGINE_INPROCESS_WEBGL_AVAILABLE:
+                action = QAction(icon, title + " (Native)", self.actionGroup)
+                action.setObjectName(objName + "WE")
+                action.triggered.connect(lambda c, a=action: self.openExporterInProc(a))
 
-            self.iface.addPluginToWebMenu(PLUGIN_NAME, self.actionWebEng)
+            if os.name == "nt":
+                action = QAction(icon, title + " (Embedded External)", self.actionGroup)
+                action.setObjectName(objName + "Emb")
+                action.triggered.connect(lambda c, a=action: self.openExporterEmbedded(a))
 
-        if WEBKIT_AVAILABLE:
-            self.actionWebKit = QAction(icon, title + " (WebKit)", self.actionGroup)
-            self.actionWebKit.setObjectName(objName + "WebKit")
-            self.actionWebKit.triggered.connect(self.openExporterWebKit)
+            action = QAction(icon, title + " (Separate External)", self.actionGroup)
+            action.setObjectName(objName + "Sep")
+            action.triggered.connect(lambda c, a=action: self.openExporerSeparate(a))
 
-            self.iface.addPluginToWebMenu(PLUGIN_NAME, self.actionWebKit)
+        action = QAction(icon, title + " (No Preview)", self.actionGroup)
+        action.setObjectName(objName + "WoP")
+        action.triggered.connect(lambda c, a=action: self.openExporerWithoutPreview(a))
 
-        if Qgis.QGIS_VERSION_INT >= 33600 and WEBKIT_AVAILABLE:
-            if WEBENGINE_AVAILABLE:
-                self.actionWebEng.setCheckable(True)
+        for action in self.actionGroup.actions():
+            action.setCheckable(True)
 
-            self.actionWebKit.setCheckable(True)
+            lastAction = QSettings().value(self.LAST_ACTION)
+            if action.objectName() == lastAction:
+                action.setChecked(True)
 
-            if QSettings().value("/Qgis2threejs/preferWebKit", False) or not WEBENGINE_AVAILABLE:
-                self.actionWebKit.setChecked(True)
-            else:
-                self.actionWebEng.setChecked(True)
+            self.iface.addPluginToWebMenu(PLUGIN_NAME, action)
 
         # connect signal-slot
         QgsProject.instance().removeAll.connect(self.allLayersRemoved)
@@ -81,89 +94,100 @@ class Qgis2threejs:
         QgsProject.instance().removeAll.disconnect(self.allLayersRemoved)
 
         # remove the web menu items and icon
-        self.action.triggered.disconnect(self.openExporter)
+        self.action.triggered.disconnect(self.openExporterLastAction)
         self.iface.removeWebToolBarIcon(self.action)
 
-        if Qgis.QGIS_VERSION_INT >= 33600:
-            self.actionWebEng.triggered.disconnect(self.openExporterWebEng)
-            self.iface.removePluginWebMenu(PLUGIN_NAME, self.actionWebEng)
-
-        if WEBKIT_AVAILABLE:
-            self.actionWebKit.triggered.disconnect(self.openExporterWebKit)
-            self.iface.removePluginWebMenu(PLUGIN_NAME, self.actionWebKit)
+        for action in self.actionGroup.actions():
+            action.triggered.disconnect()
+            self.iface.removePluginWebMenu(PLUGIN_NAME, action)
 
         # remove provider from processing registry
         QgsApplication.processingRegistry().removeProvider(self.pprovider)
 
-        # remove temporary output directory
+        # temporary output directory
         removeTemporaryOutputDir()
 
-    def openExporter(self, _=False, webViewType=None):
-        """
-        webViewType: WEBVIEWTYPE_NONE, WEBVIEWTYPE_WEBKIT, WEBVIEWTYPE_WEBENGINE or None. None means last used web view type.
-        """
+    def openExporter(self, _=False, webViewType=WebViewType.WEBENGINE, webViewMode=WebViewMode.INPROCESS):
         if self.liveExporter:
-            logMessage("Qgis2threejs Exporter is already open.")
+            logger.info("Qgis2threejs Exporter is already open.")
             self.liveExporter.activateWindow()
             return
 
-        layersUpdated = False
+        needsToUpdateLayers = True
         proj_path = QgsProject.instance().fileName()
         if proj_path and proj_path != self.currentProjectPath:
             filepath = settingsFilePath()   # get settings file path for current project
             if os.path.exists(filepath):
                 self.exportSettings = ExportSettings()
                 self.exportSettings.loadSettingsFromFile(filepath)
-                layersUpdated = True
+                needsToUpdateLayers = False
 
         self.exportSettings = self.exportSettings or ExportSettings()
-        if not layersUpdated:
-            self.exportSettings.updateLayers()
-
         self.exportSettings.isPreview = True
+        self.exportSettings.requiresJsonSerializable = True
         self.exportSettings.setMapSettings(self.iface.mapCanvas().mapSettings())
+        if needsToUpdateLayers:
+            self.exportSettings.updateLayers()
 
         self.liveExporter = Q3DWindow(self.iface,
                                       self.exportSettings,
                                       webViewType=webViewType,
+                                      webViewMode=webViewMode,
                                       previewEnabled=self.previewEnabled)
         self.liveExporter.show()
+        self.liveExporter.previewEnabledChanged.connect(self.previewEnabledChanged)
         self.liveExporter.destroyed.connect(self.exporterDestroyed)
 
         self.currentProjectPath = proj_path
 
-    def openExporterWebEng(self):
-        if WEBENGINE_AVAILABLE:
-            self.openExporter(webViewType=WEBVIEWTYPE_WEBENGINE)
+    def openExporterLastAction(self):
+        lastAction = QSettings().value(self.LAST_ACTION)
 
-            QSettings().remove("/Qgis2threejs/preferWebKit")
-            return
-
-        url = "https://github.com/minorua/Qgis2threejs/wiki/How-to-use-Qt-WebEngine-view-with-Qgis2threejs"
-
-        msgBox = QMessageBox()
-        msgBox.setTextFormat(Qt.TextFormat.RichText)
-        msgBox.setText("PyQt-WebEngine is not installed. See <a href='{}'>wiki page</a> for details.".format(url))
-        msgBox.setWindowTitle("Qgis2threejs")
-
-        msgBox.exec()
-
-    def openExporterWebKit(self):
-        self.openExporter(webViewType=WEBVIEWTYPE_WEBKIT)
+        for action in self.actionGroup.actions():
+            if action.objectName() == lastAction:
+                action.triggered.emit()
+                return
 
         if WEBENGINE_AVAILABLE:
-            QSettings().setValue("/Qgis2threejs/preferWebKit", True)
+            if os.name == "nt":
+                self.openExporter(webViewMode=WebViewMode.EMBEDDED)
+            else:
+                self.openExporter(webViewMode=WebViewMode.SEPARATE)
+        else:
+            self.openExporter(webViewType=WebViewType.NONE)
+
+    def openExporterInProc(self, action):
+        self.openExporter(webViewMode=WebViewMode.INPROCESS)
+        self.saveLastAction(action)
+
+    def openExporterEmbedded(self, action):
+        self.openExporter(webViewMode=WebViewMode.EMBEDDED)
+        self.saveLastAction(action)
+
+    def openExporerSeparate(self, action):
+        self.openExporter(webViewMode=WebViewMode.SEPARATE)
+        self.saveLastAction(action)
+
+    def openExporerWithoutPreview(self, action):
+        self.openExporter(webViewType=WebViewType.NONE)
+        self.saveLastAction(action)
+
+    def saveLastAction(self, action):
+        QSettings().setValue(self.LAST_ACTION, action.objectName())
+
+    def previewEnabledChanged(self, enabled):
+        self.previewEnabled = enabled
 
     def exporterDestroyed(self, obj):
-        if currentWebViewType != WEBVIEWTYPE_NONE:
-            self.previewEnabled = self.liveExporter.controller.enabled      # remember preview state
-
         if DEBUG_MODE:
-            from .debug_utils import logReferenceCount
+            from .utils.debug import logReferenceCount
             logReferenceCount(self.liveExporter)
 
         self.liveExporter = None
 
     def allLayersRemoved(self):
+        if self.liveExporter:
+            return
+
         self.currentProjectPath = ""
         self.exportSettings = None
