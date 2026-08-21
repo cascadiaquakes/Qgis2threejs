@@ -1,0 +1,102 @@
+#debug {
+  background-color: rgba(0, 0, 0, 0);
+  font-size: xx-small;
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+#indicator {
+  position: absolute;
+  left: 5px;
+  bottom: 20px;
+  font-size: xx-small;
+  background-color: rgba(255, 255, 255, 0.7);
+  padding: 1px 2px;
+}
+
+#cover {
+  display: none;
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  background-color: lightgray;
+  z-index: 1001;
+}
+
+#cover img {
+  position: absolute;
+  width: 64px;
+  height: 64px;
+  left: 50%;
+  top: 50%;
+  filter: grayscale(1);
+  transform: translate(-50%, -50%);
+}
+
+#msgbar {
+  display: none;
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  padding: 8px;
+  background-color: #f0f8ff;
+  font: 14px sans-serif;
+  text-align: center;
+  z-index: 9999;
+}
+
+#msgbar.success {
+  background-color: #2e7d32;
+  color: #fff;
+}
+
+#msgbar.warning {
+  background-color: #fc0;
+  color: #222;
+}
+
+#msgbar.error {
+  background-color: #c0392b;
+  color: #fff;
+}
+
+#msgbar.closed {
+  background-color: #555;
+  color: #fff;
+}
+
+#closemsgbar {
+  float: right;
+  color: #8e998a;
+  line-height: 16px;
+  font-size: 16px;
+  width: 16px;
+  height: 16px;
+  text-align: center;
+  cursor: pointer;
+}
+
+#msgcontent {
+  padding: 0;
+}
+
+#msgcontent ul {
+  margin: 0 5px;
+}
+
+#testmarker {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: red;
+  pointer-events: none;
+  z-index: 1001;
+}

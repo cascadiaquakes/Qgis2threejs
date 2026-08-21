@@ -5,47 +5,42 @@
 import math
 from osgeo import gdal
 from qgis.PyQt.QtCore import QSize
-from qgis.core import QgsPoint, QgsProject
+from qgis.core import QgsPoint, QgsPointXY, QgsProject
 
-from .grid_builder import DEMGridBuilder, DEMTileGridBuilder
+from .block_builder import DEMBlockResampBuilder, DEMBlockRawBuilder
 from .material_builder import DEMMaterialBuilder
 from .property_reader import DEMPropertyReader
 from ..layerbuilderbase import LayerBuilderBase
 from ...const import DEMMtlType
 from ...geometry import dissolvePolygonsWithinExtent
 from ...mapextent import MapExtent
-from ....conf import DEBUG_MODE, DEF_SETS
+from ....conf import DEF_SETS, GRID_DEM_OUTPUT_MODE
 from ....utils.basic import  parseFloat
 from ....utils.js import hex_color
 from ....utils.logging import logger
 
 
 class DEMLayerBuilder(LayerBuilderBase):
-    """Generates the export data structure for a DEM layer.
+    """Generates the export data for a DEM layer."""
 
-    This builder coordinates grid builders and material builders to produce
-    a DEM block or tiled DEM blocks. It supports optional clipping to vector
-    polygons, tiled surrounding blocks, and multiple materials.
-    """
-
-    def __init__(self, layer, settings, imageManager, pathRoot=None, urlRoot=None, progress=None, log=None):
+    def __init__(self, layer, settings, imageManager, assetDestination=None, progress=None, log=None):
         """See `LayerBuilderBase.__init__()` for argument details."""
-        super().__init__(layer, settings, imageManager, pathRoot, urlRoot, progress, log)
+        super().__init__(layer, settings, imageManager, assetDestination, progress, log)
 
         self.provider = settings.demProviderByLayerId(layer.layerId)
-        self.mtlBuilder = DEMMaterialBuilder(layer, settings, imageManager, pathRoot, urlRoot)
+        self.mtlBuilder = DEMMaterialBuilder(layer, settings, imageManager, assetDestination)
 
-        gridBldClass = DEMTileGridBuilder if self.properties.get("radioButton_OriginalValues") else DEMGridBuilder
-        self.grdBuilder = gridBldClass(layer, settings, self.provider, self.mtlBuilder.materialManager, self.pathRoot, self.urlRoot)
+        BldClass = DEMBlockRawBuilder if self.properties.get("radioButton_OriginalValues") else DEMBlockResampBuilder
+        self.blockBuilder = BldClass(layer, settings, self.provider, self.mtlBuilder.materialManager, self.assetDestination)
 
     def build(self, build_blocks=False):
-        """Generate the export data structure for this DEM layer.
+        """
+        Generate the export data for this DEM layer.
 
         Args:
             build_blocks (bool): If True, construct and return DEM blocks under `data['body']['blocks']`.
 
-        Returns:
-            dict: Layer export data.
+        @returns {DEMLayerData}
         """
         if self.provider is None:
             return None
@@ -64,17 +59,17 @@ class DEMLayerBuilder(LayerBuilderBase):
                 "blocks": list(self.buildBlocks())
             }
 
-        if DEBUG_MODE:
-            d["PROPERTIES"] = self.properties
+        # d["PROPERTIES"] = self.properties
 
         return d
 
     def layerProperties(self):
-        """Return layer properties specific to this DEM layer."""
+        """
+        @returns {DEMLayerProperties}
+        """
         p = LayerBuilderBase.layerProperties(self)
         p["type"] = "dem"
-        p["clipped"] = self.properties.get("radioButton_ClipPolygon", False)
-        p["tiled"] = self.properties.get("radioButton_OriginalValues", False)
+        p["dataType"] = "mesh" if self.properties.get("radioButton_ClipPolygon") else GRID_DEM_OUTPUT_MODE
         p["mtlNames"] = [mtl.get("name", "") for mtl in self.properties.get("materials", [])]
         p["mtlIdx"] = self.layer.mtlIndex(self.properties.get("mtlId"))
 
@@ -83,17 +78,11 @@ class DEMLayerBuilder(LayerBuilderBase):
         mtlMan = self.mtlBuilder.materialManager
 
         if self.properties.get("checkBox_Sides"):
-            mi = mtlMan.getMeshMaterialIndex(hex_color(self.properties.get("colorButton_Side", DEF_SETS.SIDE_COLOR), prefix="0x"), opacity)
-            p["sides"] = {"mtl": mtlMan.build(mi),
-                          "bottom": parseFloat(self.properties.get("lineEdit_Bottom"), DEF_SETS.Z_BOTTOM)}
-
-        if self.properties.get("checkBox_Frame") and not self.properties.get("radioButton_ClipPolygon"):
-            mi = mtlMan.getLineIndex(hex_color(self.properties.get("colorButton_Edge", DEF_SETS.EDGE_COLOR), prefix="0x"), opacity)
-            p["edges"] = {"mtl": mtlMan.build(mi)}
-
-        if self.properties.get("checkBox_Wireframe"):
-            mi = mtlMan.getLineIndex(hex_color(self.properties.get("colorButton_Wireframe", DEF_SETS.WIREFRAME_COLOR), prefix="0x"), opacity)
-            p["wireframe"] = {"mtl": mtlMan.build(mi)}
+            mi = mtlMan.getMeshIndex(color=hex_color(self.properties.get("colorButton_Side", DEF_SETS.SIDE_COLOR), prefix="0x"), opacity=opacity, doubleSide=True)
+            p["sides"] = {
+                "mtl": mtlMan.build(mi),
+                "bottom": parseFloat(self.properties.get("lineEdit_Bottom"), DEF_SETS.Z_BOTTOM)
+            }
 
         return p
 
@@ -103,20 +92,17 @@ class DEMLayerBuilder(LayerBuilderBase):
 
         if orig and self.provider.CanUseOriginalValues:
             self.provider.setResampleAlg(gdal.GRA_NearestNeighbour)
-            yield from self._buildTasks_Orig()
+            yield from self._buildTasks_Raw()
         else:
             self.provider.setResampleAlg(gdal.GRA_Bilinear)
             yield from self._buildTasks_Resamp()
 
-    def _buildTasks_Orig(self):
+    def _buildTasks_Raw(self):
+        be = self.settings.baseExtent()
+
         materials = self.properties.get("materials", [])
         mtlCount = len(materials)
         currentMtlId = self.properties.get("mtlId")
-
-        be = self.settings.baseExtent()
-        if be.rotation():
-            logger.error(f'{self.layer.name}: Map rotation is not supported when using the "Use original values" option.')
-            return
 
         segments = self.properties.get("spinBox_TileSideSegments", 512)
         noClip = self.properties.get("radioButton_NoClip")
@@ -132,7 +118,7 @@ class DEMLayerBuilder(LayerBuilderBase):
             tile_cols = math.ceil((self.provider.width - 1) / segments)
             tile_rows = math.ceil((self.provider.height - 1) / segments)
 
-            data_extent_lr = layer_extent.point(1, 0)
+            lrx, lry = layer_extent.point(1, 0)     # C  (px is area)
         else:
             # clip to base extent
             layer_grect = self.provider.gridRectangle()
@@ -146,7 +132,9 @@ class DEMLayerBuilder(LayerBuilderBase):
             tile_cols = math.ceil((grect.columns() - 1) / segments)
             tile_rows = math.ceil((grect.rows() - 1) / segments)
 
-            data_extent_lr = grect.rect.xMaximum(), grect.rect.yMinimum()
+            lrx, lry = grect.rect.xMaximum(), grect.rect.yMinimum()     # C  (px is area)
+
+        layer_lrx, layer_lry = lrx - xres / 2, lry + yres / 2  # C' (px is pt)
 
         if not math.isclose(xres, yres):
             logger.error(f"{self.layer.name}: DEM pixel size is different in X and Y directions.")
@@ -160,56 +148,55 @@ class DEMLayerBuilder(LayerBuilderBase):
 
                 cx = ulx + xres / 2 + (col + 0.5) * tile_size
                 cy = uly - yres / 2 - (row + 0.5) * tile_size
-                tile_extent = MapExtent(QgsPoint(cx, cy), tile_size, tile_size)
+                tileExtent = MapExtent(QgsPoint(cx, cy), tile_size, tile_size)
 
-                tiles.append((-row, blockIndex, tile_extent, (cx, cy)))
+                tiles.append((-row, blockIndex, tileExtent))
 
-        beCenterX, beCenterY = be.center().x(), be.center().y()
-        for i, (_r, blockIndex, tile_extent, tile_center) in enumerate(sorted(tiles)):
+        for i, (_r, blockIndex, tileExtent) in enumerate(sorted(tiles)):
+                # determine the valid extent - the extent of the tile that contains data
+                ulx, uly = tileExtent.point(0, 1)              # A' (px is pt)
+                tile_lrx, tile_lry = tileExtent.point(1, 0)    # B' (px is pt)
+
+                valid_width = min(layer_lrx, tile_lrx) - ulx
+                valid_height = uly - max(layer_lry, tile_lry)
+                center = QgsPointXY(ulx + valid_width / 2, uly - valid_height / 2)
+
+                validExtent = MapExtent(center, valid_width, valid_height)
+
                 # set up material builder for first/current material
                 if self.layer.opt.allMaterials and len(materials):
                     id = materials[0].get("id")
-                    self.mtlBuilder.setup(blockIndex, tile_extent, id, useNow=bool(id == currentMtlId))
+                    self.mtlBuilder.setup(blockIndex, tileExtent, validExtent=validExtent, mtlId=id, useNow=bool(id == currentMtlId))
                 else:
-                    self.mtlBuilder.setup(blockIndex, tile_extent, useNow=True)
+                    self.mtlBuilder.setup(blockIndex, tileExtent, useNow=True)
                 yield self.mtlBuilder
 
                 # set up grid builder
                 if not self.layer.opt.onlyMaterial:
-                    # DEMTileGridBuilder
-                    self.grdBuilder.setup(blockIndex,
-                                          segments=segments,
-                                          tileExtent=tile_extent,
-                                          offsetX=tile_center[0] - beCenterX,
-                                          offsetY=tile_center[1] - beCenterY,
-                                          dataExtentLowerRight=data_extent_lr)
-                    yield self.grdBuilder
+                    # DEMBlockRawBuilder
+                    self.blockBuilder.setup(blockIndex, tileExtent, self.settings.mapTo3d().origin, segments, validExtent=validExtent)
+                    yield self.blockBuilder
 
                 # set up material builder for remaininig materials
                 if self.layer.opt.allMaterials:
                     for idx in range(1, mtlCount):
                         id = materials[idx].get("id")
-                        self.mtlBuilder.setup(blockIndex, tile_extent, id, useNow=bool(id == currentMtlId))
+                        self.mtlBuilder.setup(blockIndex, tileExtent, validExtent=validExtent, mtlId=id, useNow=bool(id == currentMtlId))
                         yield self.mtlBuilder
 
                 self.progress(i + 1, tile_cols * tile_rows)
 
     def _buildTasks_Resamp(self):
-        be = self.settings.baseExtent()
-
         materials = self.properties.get("materials", [])
         mtlCount = len(materials)
         currentMtlId = self.properties.get("mtlId")
 
+        be = self.settings.baseExtent()
         if self.mtlBuilder.currentMtlType() in (DEMMtlType.LAYER, DEMMtlType.MAPCANVAS):
             # calculate extent with the same aspect ratio as current material texture image
             tex_size = DEMPropertyReader.textureSize(self.mtlBuilder.currentMtlProperties(), be, self.settings)
             be = MapExtent(be.center(), be.width(), be.width() * tex_size.height() / tex_size.width(), be.rotation())
 
-        planeWidth, planeHeight = (be.width(), be.height())
-
-        center = be.center()
-        rotation = be.rotation()
         base_grid_seg = self.settings.demGridSegments(self.layer.layerId)
 
         # clipping
@@ -227,7 +214,7 @@ class DEMLayerBuilder(LayerBuilderBase):
         size = self.properties.get("spinBox_Size", 1) if tiles else 1
         size2 = size * size
 
-        centerBlk = DEMGridBuilder(self.layer, self.settings, self.provider, self.mtlBuilder.materialManager, self.pathRoot, self.urlRoot)
+        centerBlk = DEMBlockResampBuilder(self.layer, self.settings, self.provider, self.mtlBuilder.materialManager, self.assetDestination)
         blks = []
         for i in range(size2):
             sx = i % size - (size - 1) // 2
@@ -241,15 +228,16 @@ class DEMLayerBuilder(LayerBuilderBase):
                 extent = be
                 grid_seg = base_grid_seg
             else:
-                block_center = QgsPoint(center.x() + sx * be.width(), center.y() + sy * be.height())
-                extent = MapExtent(block_center, be.width(), be.height()).rotate(rotation, center)
+                block_center = QgsPoint(be.center().x() + sx * be.width(),
+                                        be.center().y() + sy * be.height())
+                extent = MapExtent(block_center, be.width(), be.height())
                 grid_seg = QSize(max(1, base_grid_seg.width() // roughness),
                                  max(1, base_grid_seg.height() // roughness))
 
             # set up material builder for first/current material
             if self.layer.opt.allMaterials and len(materials):
                 id = materials[0].get("id")
-                self.mtlBuilder.setup(blockIndex, extent, id, useNow=bool(id == currentMtlId))
+                self.mtlBuilder.setup(blockIndex, extent, mltId=id, useNow=bool(id == currentMtlId))
             else:
                 self.mtlBuilder.setup(blockIndex, extent, useNow=True)
             yield self.mtlBuilder
@@ -258,27 +246,25 @@ class DEMLayerBuilder(LayerBuilderBase):
             if not self.layer.opt.onlyMaterial:
                 neighbors = None
                 if is_center:
-                    grdBuilder = centerBlk
+                    blkBuilder = centerBlk
                 else:
-                    grdBuilder = self.grdBuilder
+                    blkBuilder = self.blockBuilder
                     if sx * sx <= 1 and sy * sy <= 1:
                         neighbors = [(sx, sy, centerBlk, 1)]
 
-                # DEMGridBuilder
-                grdBuilder.setup(blockIndex, grid_seg, extent, planeWidth, planeHeight,
-                                 offsetX=planeWidth * sx,
-                                 offsetY=planeHeight * sy,
+                # DEMBlockResampBuilder
+                blkBuilder.setup(blockIndex, extent, self.settings.mapTo3d().origin, grid_seg,
                                  roughness=1 if is_center else roughness,
                                  edgeRoughness=roughness if is_center else 1,
                                  clip_geometry=clip_geometry if is_center else None,
                                  neighbors=neighbors)
-                yield grdBuilder
+                yield blkBuilder
 
             # set up material builder for remaininig materials
             if self.layer.opt.allMaterials:
                 for idx in range(1, mtlCount):
                     id = materials[idx].get("id")
-                    self.mtlBuilder.setup(blockIndex, extent, id, useNow=bool(id == currentMtlId))
+                    self.mtlBuilder.setup(blockIndex, extent, mtlId=id, useNow=bool(id == currentMtlId))
                     yield self.mtlBuilder
 
             self.progress(i + 1, size2)

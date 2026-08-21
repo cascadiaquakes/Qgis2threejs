@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 from Qgis2threejs.tests.gui.testbase import GUITestBase, LayerTestBase, Box3
-
+from Qgis2threejs.tests.utils import outputPath
 
 TEST_DIR = "testproject2"
 
@@ -60,6 +60,26 @@ class TestLineLayer(LayerTestBase):
         self.sleep(2500)
 
 
+class TestWebExport(GUITestBase):
+
+    def test01_export(self):
+        from ...gui.exportdialog import ExportToWebDialog
+        dlg = ExportToWebDialog(self.WND, self.WND.settings, self.WND.controller)
+        dlg.show()
+        self.sleep(1000)
+        dlg.export()
+
+        self.sleep(5000)
+        dlg.close()
+
+class TestGLTFExport(GUITestBase):
+
+    def test01_export(self):
+        filename = outputPath("test_gui2.gltf").replace("\\", "\\\\")
+        self.runScript(f"saveAsGLTF('{filename}')")
+
+
+"""
 class TestPointCloudLayer(LayerTestBase):
 
     LAYER_ID = "pointcloud_d87d4a8e_453c_4f82_8cf9_ef2a3d340be4"
@@ -81,3 +101,4 @@ class TestPointCloudLayer(LayerTestBase):
         self.sleep(3000)
 
         self.assertBox3("Point cloud without origin shift", Box3((300.46, 300.32, 0), (495, 399.94, 49.89)), precision=4)
+"""

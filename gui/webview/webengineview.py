@@ -66,19 +66,12 @@ class Q3DWebEnginePage(Q3DWebPageCommon, QWebEnginePage):
         self.channel.registerObject("bridge", self.bridge)
         self.setWebChannel(self.channel)
 
-        # security setting for billboard, model file and point cloud layer
+        # security setting for billboard and model file
         self.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
-
-    def setup(self):
-        Q3DWebPageCommon.setup(self)
-
-        url = pluginDir("web/viewer/webengine.html").replace("\\", "/")
-        self.myUrl = QUrl.fromLocalFile(url)
-        self.reload()
 
     def reload(self):
         self.showStatusMessage("Initializing preview...")
-        self.setUrl(self.myUrl)
+        Q3DWebPageCommon.reload(self)
 
     def sendData(self, data, viaQueue=False):
         if viaQueue:
@@ -90,7 +83,7 @@ class Q3DWebEnginePage(Q3DWebPageCommon, QWebEnginePage):
     def javaScriptConsoleMessage(self, level, message, lineNumber, sourceID):
         CML = QWebEnginePage.JavaScriptConsoleMessageLevel
         if level in (CML.WarningMessageLevel, CML.ErrorMessageLevel):
-            self.jsErrorWarning.emit(bool(level == CML.ErrorMessageLevel))
+            self.jsErrorWarning.emit(bool(level == CML.ErrorMessageLevel), message, lineNumber, sourceID)
 
         if DEBUG_MODE:
             logging_level = {
@@ -165,9 +158,6 @@ class Q3DWebEngineView(Q3DWebViewCommon, QWebEngineView):
 
         dlg.setLayout(v)
         dlg.show()
-
-    def showGPUInfo(self):
-        self.load(QUrl("chrome://gpu"))
 
     def triggerTestClick(self, pos):
         w = self.findChild(QWidget)

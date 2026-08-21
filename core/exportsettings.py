@@ -90,16 +90,9 @@ class Layer:
 
     @classmethod
     def fromQgsMapLayer(cls, mapLayer):
-        geomType = layerTypeFromMapLayer(mapLayer)
-        lyr = Layer(mapLayer.id(), mapLayer.name(), geomType, visible=False)
+        layerType = layerTypeFromMapLayer(mapLayer)
+        lyr = Layer(mapLayer.id(), mapLayer.name(), layerType, visible=False)
         lyr.mapLayer = mapLayer
-
-        if geomType == LayerType.POINTCLOUD:
-            url = urlFromPCLayer(mapLayer)
-            if url:
-                lyr.properties["url"] = url
-            else:
-                return None
 
         return lyr
 
@@ -265,20 +258,27 @@ class ExportSettings:
         sp = self.sceneProperties()
         if sp.get("radioButton_FixedExtent", False):
             try:
-                self._baseExtent = MapExtent(QgsPointXY(float(sp.get("lineEdit_CenterX", 0)),
-                                                        float(sp.get("lineEdit_CenterY", 0))),
-                                             float(sp.get("lineEdit_Width", 0)),
-                                             float(sp.get("lineEdit_Height", 0)),
-                                             float(sp.get("lineEdit_Rotation", 0)))
+                self._baseExtent = MapExtent(
+                    QgsPointXY(
+                        float(sp.get("lineEdit_CenterX", 0)),
+                        float(sp.get("lineEdit_CenterY", 0))
+                    ),
+                    float(sp.get("lineEdit_Width", 0)),
+                    float(sp.get("lineEdit_Height", 0))
+                )
             except ValueError:
                 logger.warning("Invalid extent. Check out scene properties.")
 
         elif self.mapSettings:
-            self._baseExtent = MapExtent.fromMapSettings(self.mapSettings, sp.get("checkBox_FixAspectRatio", True))
+            self._baseExtent = MapExtent.fromMapSettings(
+                self.mapSettings,
+                square=sp.get("checkBox_FixAspectRatio", True),
+                ignoreRotation=True
+            )
 
         return self._baseExtent
 
-    def mapTo3d(self):
+    def mapTo3d(self) -> MapTo3D:
         if self._mapTo3d:
             return self._mapTo3d
 
@@ -314,7 +314,7 @@ class ExportSettings:
         return self.data.get("Template", DEF_SETS.TEMPLATE)
 
     def setTemplate(self, filepath):
-        """filepath: relative path from html_templates directory or absolute path to a template html file"""
+        """filepath: relative path from templates directory or absolute path to a template html file"""
         self.set("Template", filepath)
         self._templateConfig = None
 
@@ -432,10 +432,9 @@ class ExportSettings:
            Adds layer objects newly added to the project and removes layer objects
            deleted from the project. Layer IDs are renumbered."""
 
-        # Additional point cloud layers
-        layers = [lyr for lyr in self.layers() if lyr.layerId.startswith("pc:")]
+        layers = []
 
-        # DEM, vector and point cloud layers in QGIS project
+        # DEM and vector layers in QGIS project
         for mapLayer in getLayersInProject():
             layerType = layerTypeFromMapLayer(mapLayer)
             if layerType is None:
@@ -446,13 +445,6 @@ class ExportSettings:
                 # update layer and layer name
                 layer.mapLayer = mapLayer
                 layer.name = layer.properties.get("lineEdit_Name") or mapLayer.name()
-
-                if layerType == LayerType.POINTCLOUD:
-                    url = urlFromPCLayer(mapLayer)
-                    if url:
-                        layer.properties["url"] = url
-                    else:
-                        continue    # not supported format
             else:
                 layer = Layer.fromQgsMapLayer(mapLayer)
 
@@ -465,6 +457,7 @@ class ExportSettings:
             layer = self.getLayer(layerId)
             if layer is None:
                 layer = Layer(layerId, plugin.providerName(), LayerType.DEM, visible=False)
+
             layers.append(layer)
 
         # Flat plane
@@ -472,8 +465,10 @@ class ExportSettings:
         if layer:
             layer.layerId = "fp:" + createUid()
             layers.append(layer)
+
         elif len(self.layers()):
             layers += [lyr for lyr in self.layers() if lyr.layerId.startswith("fp:")]
+
         else:
             layerId = "fp:" + createUid()
             layer = Layer(layerId, "Flat Plane", LayerType.DEM, visible=False)
@@ -822,6 +817,7 @@ def calculateGridSegments(extent, sizeLevel, roughness=0):
     if roughness:
         if width % roughness != 0:
             width = int(width / roughness + 0.9999) * roughness
+
         if height % roughness != 0:
             height = int(height / roughness + 0.9999) * roughness
 
@@ -831,23 +827,8 @@ def calculateGridSegments(extent, sizeLevel, roughness=0):
 def deepcopyExcept(obj, keys_to_remove):
     if isinstance(obj, dict):
         return {k: deepcopyExcept(v, keys_to_remove) if isinstance(v, (dict, list)) else v for k, v in obj.items() if k not in keys_to_remove}
+
     elif isinstance(obj, list):
         return [deepcopyExcept(v, keys_to_remove) if isinstance(v, (dict, list)) else v for v in obj]
+
     return obj
-
-
-def urlFromPCLayer(mapLayer):
-    src = mapLayer.source()
-    if src.startswith("http"):
-        return ""       # not supported yet
-
-    if mapLayer.providerType() == "ept":
-        f = src
-    else:       # assume provider type is pdal
-        f = os.path.join(os.path.split(src)[0],
-                         "ept_" + os.path.splitext(os.path.basename(src))[0],
-                         "ept.json")
-        if not os.path.exists(f):
-            return ""
-
-    return QUrl.fromLocalFile(f).toString()

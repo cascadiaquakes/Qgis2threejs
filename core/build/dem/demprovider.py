@@ -28,6 +28,8 @@ class GDALDEMProvider:
         self.dest_wkt = dest_wkt
         self.source_wkt = source_wkt
 
+        self.nodata = NODATA_VALUE
+
         self.mem_driver = gdal.GetDriverByName("MEM")
 
         filename_utf8 = filename.encode("utf-8") if isinstance(filename, str) else filename
@@ -44,20 +46,12 @@ class GDALDEMProvider:
             "format": "MEM",
             "dstSRS": self.dest_wkt,
             "outputType": gdal.GDT_Float32,
-            "resampleAlg": gdal.GRA_Bilinear
+            "resampleAlg": gdal.GRA_Bilinear,
+            "dstNodata": NODATA_VALUE
         }
 
         if source_wkt:
             self._opts["srcSRS"] = self.source_wkt
-
-        src_nodata = self.ds.GetRasterBand(1).GetNoDataValue()
-        if src_nodata is None:
-            self.nodata = None
-            return
-
-        self._opts["srcNodata"] = src_nodata
-        self._opts["dstNodata"] = NODATA_VALUE
-        self.nodata = NODATA_VALUE
 
     def setResampleAlg(self, alg):
         self._opts["resampleAlg"] = alg
@@ -74,12 +68,12 @@ class GDALDEMProvider:
     def gridRectangle(self):
         return GridRectangle.fromGeotransform(self.ds.GetGeoTransform(), self.width, self.height)
 
-    def _read(self, width, height, gt, asList=False):
-        self._opts["width"] = width
-        self._opts["height"] = height
-        self._opts["outputBounds"] = [gt[0], gt[3] + gt[5] * height, gt[0] + gt[1] * width, gt[3]]
+    def _read(self, width, height, geotransform, asList=False, asNumpyArray=False):
+        if geotransform[2]:
+            warped_ds = self._readReprojectImage(width, height, geotransform)
+        else:
+            warped_ds = self._readWarp(width, height, geotransform)
 
-        warped_ds = gdal.Warp("", self.ds, **self._opts)
         band = warped_ds.GetRasterBand(1)
 
         if numpy is None:
@@ -89,13 +83,39 @@ class GDALDEMProvider:
             return ba
 
         arr = band.ReadAsArray()
+        if asNumpyArray:
+            return arr
+
         if asList:
             return arr.flatten().tolist()
+
         return arr.tobytes()
+
+    def _readWarp(self, width, height, gt):
+        self._opts["width"] = width
+        self._opts["height"] = height
+        self._opts["outputBounds"] = [gt[0], gt[3] + gt[5] * height, gt[0] + gt[1] * width, gt[3]]
+
+        return gdal.Warp("", self.ds, **self._opts)
+
+    def _readReprojectImage(self, width, height, geotransform):
+        warped_ds = self.mem_driver.Create("", width, height, 1, gdal.GDT_Float32)
+        warped_ds.SetProjection(self.dest_wkt)
+        warped_ds.SetGeoTransform(geotransform)
+        warped_ds.GetRasterBand(1).SetNoDataValue(self.nodata)
+
+        options = ["INIT_DEST=NO_DATA"]
+
+        gdal.ReprojectImage(self.ds, warped_ds, self.source_wkt, None, self._opts["resampleAlg"], options=options)
+
+        return warped_ds
 
     def read(self, width, height, extent):
         """read data into a byte array"""
         return self._read(width, height, extent.geotransform(width, height))
+
+    def readAsArray(self, width, height, extent):
+        return self._read(width, height, extent.geotransform(width, height), asNumpyArray=True)
 
     def readValues(self, width, height, extent):
         """read data into a list"""
@@ -112,21 +132,6 @@ class GDALDEMProvider:
         geotransform = [x - res / 2, res, 0, y + res / 2, 0, -res]
         return self._read(1, 1, geotransform, asList=True)[0]
 
-    def readValueOnTriangles(self, x, y, xmin, ymin, xres, yres):
-        mx0 = floor((x - xmin) / xres)
-        my0 = floor((y - ymin) / yres)
-        px0 = xmin + xres * mx0
-        py0 = ymin + yres * my0
-        geotransform = [px0, xres, 0, py0 + yres, 0, -yres]
-        z = self._read(2, 2, geotransform, asList=True)
-
-        sdx = (x - px0) / xres
-        sdy = (y - py0) / yres
-
-        if sdx <= sdy:
-            return z[0] + (z[1] - z[0]) * sdx + (z[2] - z[0]) * (1 - sdy)
-        return z[3] + (z[2] - z[3]) * (1 - sdx) + (z[1] - z[3]) * sdy
-
 
 class FlatDEMProvider:
 
@@ -141,6 +146,9 @@ class FlatDEMProvider:
 
     def read(self, width, height, extent):
         return struct.pack(f"{width * height}f", *([self.value] * width * height))
+
+    def readAsArray(self, width, height, extent):
+        return numpy.full((height, width), self.value, dtype=numpy.float32)
 
     def readValues(self, width, height, extent):
         return [self.value] * width * height

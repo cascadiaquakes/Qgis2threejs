@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # begin: 2016-02-10
 
-from collections import deque
 from functools import wraps
 from qgis.PyQt.QtCore import QEventLoop, QObject, QTimer, QThread, pyqtSignal, pyqtSlot
 from qgis.core import Qgis, QgsProject
@@ -12,6 +11,7 @@ from .taskmanager import Task, TaskManager
 from ..build.builder import ThreeJSBuilder
 from ..const import LayerType, ScriptFile
 from ..exportsettings import ExportSettings, Layer
+from ... import conf
 from ...conf import DEBUG_MODE
 from ...utils.js import hex_color, js_bool
 from ...utils.logging import logger
@@ -25,65 +25,6 @@ def requires_enabled(func):
             return
         return func(self, *args, **kwargs)
     return wrapper
-
-
-class ConnectionManager:
-
-    def __init__(self, controller, webPage):
-        self.controller = controller
-        self.builder = controller.builder
-        self.webPage = webPage
-        self._isConnected = False
-
-    def setup(self):
-        """Setup signal-slot connections between controller interface, builder, and 3D view interface."""
-        # web page -> controller
-        self.webPage.loadFinished.connect(self.controller.pageLoaded)
-
-        # web bridge -> controller
-        self.webPage.bridge.initialized.connect(self.controller.viewerInitialized)
-
-        # controller -> builder
-        self.controller.buildSceneRequest.connect(self.builder.buildSceneSlot)
-        self.controller.buildLayerRequest.connect(self.builder.buildLayerSlot)
-
-        # task manager -> controller
-        self.controller.taskManager.executeTask.connect(self.controller.executeTask)
-        self.controller.taskManager.abortCurrentTask.connect(self.controller.abortCurrentTask)
-        self.controller.taskManager.allTasksFinalized.connect(self.controller.allTasksFinalized)
-
-        # builder -> controller
-        self.builder.dataReady.connect(self.controller.appendDataToSendQueue)
-        self.builder.progressUpdated.connect(self.controller.builderProgressUpdated)
-
-        # builder -> task manager
-        self.builder.taskCompleted.connect(self.controller.taskManager.taskCompleted)
-        self.builder.taskFailed.connect(self.controller.taskManager.taskFailed)
-        self.builder.taskAborted.connect(self.controller.taskManager.taskAborted)
-
-        self._isConnected = True
-
-    def teardown(self):
-        if self._isConnected:
-            signals = [
-                self.webPage.loadFinished,
-                self.webPage.bridge.initialized,
-                self.controller.buildSceneRequest,
-                self.controller.buildLayerRequest,
-                self.controller.taskManager.executeTask,
-                self.controller.taskManager.abortCurrentTask,
-                self.controller.taskManager.allTasksFinalized,
-                self.builder.dataReady,
-                self.builder.progressUpdated,
-                self.builder.taskCompleted,
-                self.builder.taskFailed,
-                self.builder.taskAborted
-            ]
-
-            for signal in signals:
-                signal.disconnect()
-
-        self.controller = None
 
 
 class Q3DController(QObject):
@@ -103,6 +44,7 @@ class Q3DController(QObject):
         self.webPage = webPage
         self.offScreen = offScreen
         self._enabled = enabledAtStart
+        self._conns = []
 
         # settings
         if settings is None:
@@ -129,18 +71,18 @@ class Q3DController(QObject):
             self.thread.setObjectName("builderThread")
 
             # move builder to worker thread and start event loop
-            if DEBUG_MODE:
-                assert self.builder.parent() is None
+            if DEBUG_MODE and self.builder.parent() is not None:
+                raise AssertionError("builder.parent() must be None")
 
             self.builder.moveToThread(self.thread)
             self.thread.start()
 
-        # connections
-        self.conn = ConnectionManager(self, webPage)
-
         # task management
         self.taskManager = TaskManager(self, settings)
         self.taskManager.setObjectName("taskManager")
+
+        # connections
+        self.setupConnections()
 
         # progress
         self.currentProgress = -1
@@ -165,6 +107,43 @@ class Q3DController(QObject):
             self.thread.wait()
 
             self.builder.deleteLater()
+
+    def setupConnections(self):
+        """Setup signal-slot connections between controller, builder, and 3D view interface."""
+        conns = ([
+            # web page -> controller
+            (self.webPage.loadFinished, self.pageLoaded),
+
+            # web bridge -> controller
+            (self.webPage.bridge.initialized, self.viewerInitialized),
+
+            # controller -> builder
+            (self.buildSceneRequest, self.builder.buildSceneSlot),
+            (self.buildLayerRequest, self.builder.buildLayerSlot),
+
+            # task manager -> controller
+            (self.taskManager.executeTask, self.executeTask),
+            (self.taskManager.abortCurrentTask, self.abortCurrentTask),
+            (self.taskManager.allTasksFinalized, self.allTasksFinalized),
+
+            # builder -> controller
+            (self.builder.dataReady, self.appendDataToSendQueue),
+            (self.builder.progressUpdated, self.builderProgressUpdated),
+
+            # builder -> task manager
+            (self.builder.taskCompleted, self.taskManager.taskCompleted),
+            (self.builder.taskFailed, self.taskManager.taskFailed),
+            (self.builder.taskAborted, self.taskManager.taskAborted)
+        ])
+
+        for sig, slo in conns:
+            self._conns.append(sig.connect(slo))
+
+    def teardownConnections(self):
+        for conn in self._conns:
+            self.disconnect(conn)
+
+        self._conns.clear()
 
     @property
     def enabled(self):
@@ -223,15 +202,15 @@ class Q3DController(QObject):
 
         configs = []
         if self.settings.isOrthoCamera():
-            configs.append("Q3D.Config.orthoCamera = true;")
+            configs.append("conf.orthoCamera = true;")
 
         p = self.settings.widgetProperties("NorthArrow")
         if p.get("visible"):
-            configs.append("Q3D.Config.northArrow.enabled = true;")
-            configs.append("Q3D.Config.northArrow.color = {};".format(hex_color(p.get("color", 0), prefix="0x")))
+            configs.append("conf.northArrow.enabled = true;")
+            configs.append("conf.northArrow.color = {};".format(hex_color(p.get("color", 0), prefix="0x")))
 
         if not self.settings.isNavigationEnabled():
-            configs.append("Q3D.Config.navigation.enabled = false;")
+            configs.append("conf.navigation.enabled = false;")
 
         if configs:
             self.runScript("\n".join(configs))
@@ -245,12 +224,14 @@ class Q3DController(QObject):
         header = self.settings.headerLabel()
         footer = self.settings.footerLabel()
         if header or footer:
-            self.sendData({"type": "labels",
-                           "Header": header,
-                           "Footer": footer})
+            self.sendData({
+                "type": "labels",
+                "Header": header,
+                "Footer": footer
+            })
         # crs check
         if QgsProject.instance().crs().isGeographic():
-            self.webPage.showMessageBar("Current CRS is a geographic coordinate system. Please change it to a projected coordinate system.", warning=True)
+            self.webPage.showMessageBar("Please use a projected CRS instead of a geographic CRS to view the 3D scene.")
 
         self.clearStatusMessage()
 
@@ -271,32 +252,34 @@ class Q3DController(QObject):
         self.aborted = False
 
         try:
-            if task == Task.RELOAD_PAGE:
-                self.webPage.reload()
+            match task:
+                case Task.RELOAD_PAGE:
+                    self.webPage.reload()
 
-            elif task == Task.BUILD_SCENE:
-                self.buildScene()
+                case Task.BUILD_SCENE:
+                    self.buildScene()
 
-            elif task == Task.UPDATE_SCENE_OPTS:
-                self.updateSceneOptions(callback=self.taskManager.taskFinalized)
+                case Task.UPDATE_SCENE_OPTS:
+                    self.updateSceneOptions(callback=self.taskManager.taskFinalized)
 
-            elif isinstance(task, Layer):   # BUILD_LAYER
-                if self.settings.getLayer(task.layerId):
-                    if task.visible:
-                        self.buildLayer(task)
+                case Layer():   # BUILD_LAYER
+                    if self.settings.getLayer(task.layerId):
+                        if task.visible:
+                            self.buildLayer(task)
+                        else:
+                            self.hideLayer(task, callback=self.taskManager.taskFinalized)
                     else:
-                        self.hideLayer(task, callback=self.taskManager.taskFinalized)
-                else:
-                    logger.info(f"Layer {task.layerId} not found in settings. Ignored.")
+                        logger.info(f"Layer {task.layerId} not found in settings. Ignored.")
 
-            elif isinstance(task, dict):    # RUN_SCRIPT or SEND_DATA
-                if task.get("type") == "script":
-                    self.runScript(task.get("script"), callback=self.taskManager.taskFinalized)
-                else:
+                case {"type": "script", "script": script}:      # RUN_SCRIPT
+                    self.runScript(script, callback=self.taskManager.taskFinalized)
+
+                case dict():    # SEND_DATA
                     self.appendDataToSendQueue(data=task)
                     self.taskManager.taskFinalized()
-            else:
-                logger.warning(f"Unknown task: {task}")
+
+                case _:
+                    logger.warning(f"Unknown task: {task}")
 
         except Exception as _:
             import traceback
@@ -336,10 +319,10 @@ class Q3DController(QObject):
         lines.append("setBackgroundColor({});".format(params))
 
         # coordinate display
-        lines.append("Q3D.Config.coord.visible = {};".format(js_bool(self.settings.coordDisplay())))
+        lines.append("conf.coord.visible = {};".format(js_bool(self.settings.coordDisplay())))
 
         latlon = self.settings.isCoordLatLon()
-        lines.append("Q3D.Config.coord.latlon = {};".format(js_bool(latlon)))
+        lines.append("conf.coord.latlon = {};".format(js_bool(latlon)))
 
         if latlon:
             self.loadScriptFiles([ScriptFile.PROJ4])
@@ -349,17 +332,19 @@ class Q3DController(QObject):
     def buildLayer(self, layer):
         self.taskManager.processingLayer = layer
 
+        objType = layer.properties.get("comboBox_ObjectType")
         files = []
-        if layer.type == LayerType.POINT and layer.properties.get("comboBox_ObjectType") == "3D Model":
-            files = [ScriptFile.COLLADALOADER,
-                     ScriptFile.GLTFLOADER]
+        if layer.type == LayerType.POINT:
+            if objType == "3D Model":
+                files = [ScriptFile.COLLADALOADER,
+                         ScriptFile.GLTFLOADER]
 
-        elif layer.type == LayerType.LINESTRING and layer.properties.get("comboBox_ObjectType") == "Thick Line":
-            files = [ScriptFile.MESHLINE]
+        elif layer.type == LayerType.LINESTRING:
+            if objType == "Thick Line":
+                files = [ScriptFile.MESHLINE]
 
-        elif layer.type == LayerType.POINTCLOUD:
-            files = [ScriptFile.POTREE,
-                     ScriptFile.PCLAYER]
+            elif objType == "Box":
+                files = [ScriptFile.BUFGEOMUTILS]
 
         if files:
             self.loadScriptFiles(files, callback=lambda: self._buildLayer(layer))
@@ -389,10 +374,10 @@ class Q3DController(QObject):
                 logger.debug(f'Discarded {data.get("type")} data: processing aborted')
             return
 
-        if DEBUG_MODE and len(self.webPage.sendQueue) > 1:
-            logger.debug(f'Sending/loading data is busy. Added data: {data.get("type")}, Queue length: {len(self.webPage.sendQueue)}')
+        # if DEBUG_MODE and len(self.webPage.sendQueue) > 1:
+        #     logger.debug(f'Sending/loading data is busy. Added data: {data.get("type")}, Queue length: {len(self.webPage.sendQueue)}')
 
-        self.webPage.sendQueue.append(data)
+        self.sendData(data, viaQueue=True)
 
     # web page access methods
     def updateWidget(self, name, properties):
@@ -406,8 +391,6 @@ class Q3DController(QObject):
                 "Header": properties.get("Header", ""),
                 "Footer": properties.get("Footer", "")
             })
-        else:
-            return
 
     def cameraState(self, flat=False):
         return self.runScript("cameraState({})".format(1 if flat else 0), wait=True)
@@ -434,8 +417,7 @@ class Q3DController(QObject):
 
     @pyqtSlot(int, int, str)
     def builderProgressUpdated(self, current, total, msg):
-        # if DEBUG_MODE:
-        #    logger.debug(f"{current} / {total} ({msg}) Dequeued: {self.taskManager.dequeuedLayerCount}, Total: {self.taskManager.totalLayerCount}")
+        # logger.debug(f"{current} / {total} ({msg}) Dequeued: {self.taskManager.dequeuedLayerCount}, Total: {self.taskManager.totalLayerCount}")
 
         total = total or 100
         if self.taskManager.totalLayerCount:
@@ -452,6 +434,9 @@ class Q3DController(QObject):
     def sendData(self, data, viaQueue=False):
         self.webPage.sendData(data, viaQueue)
 
+        if conf.VALIDATE_DATA:
+            self.validateData(data)
+
     @requires_enabled
     def runScript(self, string, message="", sourceID="controller.py", callback=None, wait=False):
         return self.webPage.runScript(string, message, sourceID, callback, wait)
@@ -459,3 +444,9 @@ class Q3DController(QObject):
     @requires_enabled
     def loadScriptFiles(self, script_ids, callback=None):
         self.webPage.loadScriptFiles(script_ids, callback=callback)
+
+    def validateData(self, data):
+        from ...utils.debug import validateData
+        e = validateData(data)
+        if e and conf.IS_TESTING:
+            raise e

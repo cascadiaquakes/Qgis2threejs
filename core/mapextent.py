@@ -9,18 +9,23 @@ from qgis.core import QgsPointXY, QgsRectangle, QgsGeometry
 
 class MapExtent:
 
-    def __init__(self, center, width, height, rotation=0):
-        """
-        args:
-          center        -- QgsPointXY
-          width, height -- float
-          rotation      -- int/float. in degrees counter-clockwise.
-        """
+    def __init__(self, center: QgsPointXY, width: float, height: float, rotation: float = 0):
         self._center = center
         self._width = width
         self._height = height
         self._rotation = rotation
         self._updateDerived()
+
+    def __eq__(self, other):
+        if not isinstance(other, MapExtent):
+            return NotImplemented
+
+        return (
+            self._center == other._center
+            and self._width == other._width
+            and self._height == other._height
+            and self._rotation == other._rotation
+        )
 
     def clone(self):
         return MapExtent(self._center, self._width, self._height, self._rotation)
@@ -134,9 +139,9 @@ class MapExtent:
         return MapExtent(rect.center(), rect.width(), rect.height())
 
     @staticmethod
-    def fromMapSettings(mapSettings, square=False):
+    def fromMapSettings(mapSettings, square=False, ignoreRotation=False):
         extent = mapSettings.visibleExtent()
-        rotation = mapSettings.rotation()
+        rotation = 0 if ignoreRotation else mapSettings.rotation()
         if rotation == 0:
             e = MapExtent(extent.center(), extent.width(), extent.height())
         else:
@@ -198,7 +203,7 @@ class MapExtent:
 
         return geotransform
 
-    def center(self):
+    def center(self) -> QgsPointXY:
         return self._center
 
     def width(self):
@@ -212,6 +217,15 @@ class MapExtent:
 
     def unrotatedRect(self):
         return self._unrotated_rect
+
+    def toDict(self):
+        return {
+            "cx": self._center.x(),
+            "cy": self._center.y(),
+            "width": self._width,
+            "height": self._height,
+            "rotation": self._rotation
+        }
 
     def geometry(self):
         geom = QgsGeometry.fromRect(self._unrotated_rect)

@@ -6,16 +6,14 @@
 import json
 
 # This module may be used in an external process rather than within the QGIS process.
-from PyQt6.QtCore import QEventLoop, QTimer, pyqtSignal
-from PyQt6.QtGui import QDesktopServices
-from PyQt6.QtWidgets import QMessageBox
-from PyQt6.QtWebEngineCore import QWebEnginePage
+from PyQt6.QtCore import QEventLoop, QTimer, QUrl, pyqtSignal
 
 from .conf import DEBUG_MODE
 from .webbridge import WebBridge
 from .sendqueue import SendQueue
 from .utils import logger
 from ...core.const import ScriptFile
+from ...utils.basic import pluginDir
 from ...utils.js import js_bool
 
 
@@ -28,7 +26,7 @@ class Q3DWebPageCommon:
     SendQueueClass = SendQueue
 
     # signals
-    jsErrorWarning = pyqtSignal(bool)       # is_error
+    jsErrorWarning = pyqtSignal(bool, str, int, str)       # isError, message, lineNumber, sourceID
 
     def __init__(self, _=None):
         self.loadedScripts = {}
@@ -42,11 +40,16 @@ class Q3DWebPageCommon:
         self.sendQueue = self.SendQueueClass(self.bridge)
         self.bridge.dataLoaded.connect(self.sendQueue.dataLoaded)
 
+        self.previewUrl = QUrl.fromLocalFile(pluginDir("web/webengine.html").replace("\\", "/"))
+
     def setup(self):
-        pass
+        self.reload()
 
     def teardown(self):
         pass
+
+    def reload(self):
+        self.setUrl(self.previewUrl)
 
     def pageLoaded(self, _ok):
         self.loadedScripts = {}
@@ -67,8 +70,10 @@ class Q3DWebPageCommon:
         if callback:
             self.loadScriptCallbacks.setdefault(scriptFileId, []).append(callback)
 
-        path = "../js/" + ScriptFile.PATHS[scriptFileId]
-        script = f"loadScriptFile('{path}', function () {{pyObj.emitScriptReady({scriptFileId})}})"
+        path, type = ScriptFile.FILES[scriptFileId]
+        is_module = js_bool(type != ScriptFile.TYPE_NON_MODULE)
+        is_namespace = js_bool(type == ScriptFile.TYPE_NAMESPACE)
+        script = f"loadScriptFile('{path}', () => {{pyObj.emitScriptReady({scriptFileId})}}, {is_module}, {is_namespace})"
 
         if wait:
             loop = QEventLoop()
@@ -151,23 +156,17 @@ class Q3DWebPageCommon:
 
         return result
 
-    def showMessageBar(self, msg, timeout_ms=0, warning=False):
+    def showMessageBar(self, msg, className="warning", timeout_ms=0):
         """Show a message bar at the top of the web page.
         Args:
             msg: Message text or HTML string to display.
+            className: Class name to apply to the message bar.
             timeout_ms: Time in milliseconds before the message bar is hidden.
-            warning: If True, display the message bar in warning style.
         """
-        self.runScript(f"showMessageBar({json.dumps(msg)}, {timeout_ms}, {js_bool(warning)})")
+        self.runScript(f'showMessageBar({json.dumps(msg)}, "{className}", {timeout_ms})')
 
     def showStatusMessage(self, message, timeout_ms=0):
         self.bridge.statusMessage.emit(message, timeout_ms)
-
-    def acceptNavigationRequest(self, url, type, isMainFrame):
-        if type == QWebEnginePage.NavigationType.NavigationTypeLinkClicked:
-            QDesktopServices.openUrl(url)
-            return False
-        return True
 
     def requestRendering(self, waitUntilFinished=False):
         def render():
@@ -191,6 +190,7 @@ class Q3DWebPageCommon:
 
 class Q3DWebViewCommon:
 
+    closed = pyqtSignal()
     devToolsClosed = pyqtSignal()
     fileDropped = pyqtSignal(list)
     previewStateChanged = pyqtSignal(int)       # PreviewState
@@ -208,17 +208,23 @@ class Q3DWebViewCommon:
         self._page.teardown()
         self._page = None
 
+    def startPreview(self):
+        pass
+
+    def stopPreview(self):
+        pass
+
     def runScript(self, string, message="", sourceID="webviewcommon.py", callback=None, wait=False):
         return self._page.runScript(string, message, sourceID, callback, wait)
 
-    def showJSInfo(self):
-        def showInfo(info):
-            QMessageBox.information(self, "three.js Renderer Info", str(info))
+    def showGPUInfo(self):
+        self._page.setUrl(QUrl("chrome://gpu"))
 
-        self.runScript("app.renderer.info", callback=showInfo)
+    def setPreviewEnabled(self, enabled):
+        pass
 
-    # <abstract methods>
-    # def setPreviewEnabled(self, enabled):
-    # def showDevTools(self):
-    # def showGPUInfo(self):
-    # def triggerTestClick(self, pos):
+    def showDevTools(self):
+        pass
+
+    def triggerTestClick(self, pos):
+        pass

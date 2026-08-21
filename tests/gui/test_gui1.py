@@ -169,7 +169,7 @@ class DialogLayoutCheck(GUITestBase):
 
     def test02_Layer(self):
         ids = [test.LAYER_ID for test in [TestDEMLayer, TestPointLayer, TestLineLayer, TestPolygonLayer]]
-        ids += ["pc:potree16260303094523", "fp:e22b3153"]
+        ids += ["fp:e22b3153"]      # "pc:potree16260303094523"
 
         for id in ids:
             self.checkLayerDialog(self.WND.settings.getLayer(id))
@@ -189,17 +189,12 @@ class DialogLayoutCheck(GUITestBase):
         dlg = SettingsDialog(self.WND)
         self.checkDialog(dlg)
 
-    def test06_AddPointCloud(self):
-        from ...gui.window import AddPointCloudLayerDialog
-        dlg = AddPointCloudLayerDialog(self.WND)
-        self.checkDialog(dlg)
-
-    def test07_AddPointCloud(self):
+    def test07_NorthArrow(self):
         from ...gui.window import NorthArrowDialog
         dlg = NorthArrowDialog(self.WND, self.WND.settings.widgetProperties("NorthArrow"))
         self.checkDialog(dlg)
 
-    def test08_AddPointCloud(self):
+    def test08_HFLabel(self):
         from ...gui.window import HFLabelDialog
         dlg = HFLabelDialog(self.WND, self.WND.settings.widgetProperties("Label"))
         self.checkDialog(dlg)

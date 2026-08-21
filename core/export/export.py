@@ -11,15 +11,17 @@ from qgis.PyQt.QtCore import QDir, QEventLoop, QFileInfo, QObject, QSize, QTimer
 from qgis.PyQt.QtGui import QImage, QPainter
 
 from ..build.builder import ThreeJSBuilder, LayerBuilderFactory
-from ..build.datamanager import ImageManager
+from ..build.datamanager.image import ImageManager
 from ..build.vector.builder import VectorLayerBuilder
 from ..const import LayerType, ScriptFile
 from ..exportsettings import ExportSettings
+from ..storagelocation import StorageLocation
 from ..controller.controller import Q3DController
 from ...conf import DEBUG_MODE, PLUGIN_VERSION
 from ...gui.webview.const import WebViewType, WebViewMode
 from ...gui import webview
 from ...utils import file as file_utils, js as js_utils
+from ...utils.basic import pluginDir
 from ...utils.logging import logger
 
 
@@ -145,29 +147,29 @@ class ThreeJSExporter(QObject):
         # scene
         sp = self.settings.sceneProperties()
         if sp.get("radioButton_Color"):
-            options.append("Q3D.Config.bgColor = {};".format(js_utils.hex_color(sp.get("colorButton_Color", 0), prefix="0x")))
+            options.append("conf.bgColor = {};".format(js_utils.hex_color(sp.get("colorButton_Color", 0), prefix="0x")))
 
         if not self.settings.coordDisplay():
-            options.append("Q3D.Config.coord.visible = false;")
+            options.append("conf.coord.visible = false;")
 
         if self.settings.isCoordLatLon():
-            options.append("Q3D.Config.coord.latlon = true;")
+            options.append("conf.coord.latlon = true;")
 
         # camera
         if self.settings.isOrthoCamera():
-            options.append("Q3D.Config.orthoCamera = true;")
+            options.append("conf.orthoCamera = true;")
 
         # web export options
         opts = self.settings.options()
         if opts:
             for key in opts:
-                options.append("Q3D.Config.{} = {};".format(key, js_utils.pyobj2js(self.settings.option(key))))
+                options.append("conf.{} = {};".format(key, js_utils.pyobj2js(self.settings.option(key))))
 
         # North arrow
         p = self.settings.widgetProperties("NorthArrow")
         if p.get("visible"):
-            options.append("Q3D.Config.northArrow.enabled = true;")
-            options.append("Q3D.Config.northArrow.color = {};".format(js_utils.hex_color(p.get("color", 0), prefix="0x")))
+            options.append("conf.northArrow.enabled = true;")
+            options.append("conf.northArrow.color = {};".format(js_utils.hex_color(p.get("color", 0), prefix="0x")))
 
         # read html template
         with open(config["path"], "r", encoding="utf-8") as f:
@@ -176,12 +178,14 @@ class ThreeJSExporter(QObject):
         mapping = {
             "title": self.settings.title(),
             "options": "\n".join(options),
-            "scripts": "\n".join(self.scripts()),
+            "scripts": self.scripts(),
+            "imports": self.imports(),
             "scenefile": "./data/{}/scene.{}".format(self.settings.outputFileTitle(), "js" if self.settings.localMode else "json"),
             "header": self.settings.headerLabel(),
             "footer": self.settings.footerLabel(),
             "narration": narration_html,
-            "version": PLUGIN_VERSION
+            "version": PLUGIN_VERSION,
+            "deps": ", ".join([f"<a href=\"{d['url']}\">{d['name']}</a>" for d in self.dependencies()])
         }
         for key, value in mapping.items():
             html = html.replace("${" + key + "}", value)
@@ -190,23 +194,37 @@ class ThreeJSExporter(QObject):
         with open(self.settings.outputFileName(), "w", encoding="utf-8") as f:
             f.write(html)
 
+        # create a windows batch file
+        tmpl_path = os.path.join(os.path.dirname(__file__), "local_server.bat.tmpl")
+        batch_path = os.path.join(self.settings.outputDirectory(), os.path.basename(self.settings.outputFileTitle()) + ".bat")
+        o4w_root = os.environ.get("OSGEO4W_ROOT", "C:\\OSGeo4W")
+
+        with open(tmpl_path, "r", encoding="utf-8") as f:
+            tmpl = f.read()
+
+        with open(batch_path, "w", encoding="utf-8") as f:
+            f.write(tmpl.format(o4w_root=o4w_root, file_title=self.settings.outputFileTitle()))
+
     def nextLayerIndex(self):
         self._index += 1
         return self._index
 
     def filesToCopy(self):
+        LIB = "web/js/lib"
+        THREE = LIB + "/three"
+
         # three.js library
-        files = [{"dirs": ["web/js/lib/threejs"]}]
+        files = [{"dirs": [THREE]}]
 
         # controls
-        files.append({"files": ["web/js/lib/threejs/controls/" + self.settings.controls()], "dest": "threejs"})
+        files.append({"files": [THREE + "/controls/" + self.settings.controls()], "dest": "three/controls"})
 
         if self.settings.isNavigationEnabled():
-            files.append({"files": ["web/js/lib/threejs/editor/ViewHelper.js"], "dest": "threejs"})
+            files.append({"files": [THREE + "/helpers/ViewHelper.js"], "dest": "three/helpers"})
 
         # outline effect
         if self.settings.useOutlineEffect():
-            files.append({"files": ["web/js/lib/threejs/effects/OutlineEffect.js"], "dest": "threejs"})
+            files.append({"files": [THREE + "/effects/OutlineEffect.js"], "dest": "three/effects"})
 
         # template specific files
         config = self.settings.templateConfig()
@@ -226,20 +244,20 @@ class ThreeJSExporter(QObject):
 
         # proj4js
         if self.settings.isCoordLatLon():
-            files.append({"dirs": ["web/js/lib/proj4js"]})
+            files.append({"dirs": [LIB + "/proj4js"]})
 
         # layer-specific dependencies
-        wl = pc = True
+        added = set()
         for layer in [lyr for lyr in self.settings.layers() if lyr.visible]:  # HACK: lyr.export
+            objType = layer.properties.get("comboBox_ObjectType")
             if layer.type == LayerType.LINESTRING:
-                if layer.properties.get("comboBox_ObjectType") == "Thick Line" and wl:
-                    files.append({"dirs": ["web/js/lib/meshline"]})
-                    wl = False
+                if objType == "Thick Line" and "meshline" not in added:
+                    files.append({"dirs": [LIB + "/meshline"]})
+                    added.add("meshline")
 
-            elif layer.type == LayerType.POINTCLOUD and pc:
-                files.append({"dirs": ["web/js/lib/potree-core"], "subdirs": True})
-                files.append({"files": ["web/js/pointcloudlayer.js"]})
-                pc = False
+                elif objType == "Box" and "geomutils" not in added:
+                    files.append({"files": [THREE + "/utils/BufferGeometryUtils.js"], "dest": "three/utils"})
+                    added.add("geomutils")
 
         # model loades and model files
         for manager in self.modelManagers:
@@ -249,62 +267,108 @@ class ThreeJSExporter(QObject):
 
         # animation
         if self.settings.isAnimationEnabled():
-            files.append({"dirs": ["web/js/lib/tweenjs"]})
+            files.append({"dirs": [LIB + "/tweenjs"]})
 
         return files
 
     def scripts(self):
         files = []
 
-        # three.js and controls
-        files.append("./threejs/three.min.js")
-        files.append("./threejs/{}".format(self.settings.controls()))
-
-        if self.settings.isNavigationEnabled():
-            files.append("./threejs/ViewHelper.js")
-
-        # outline effect
-        if self.settings.useOutlineEffect():
-            files.append("./threejs/OutlineEffect.js")
-
         # html template config
         config = self.settings.templateConfig()
         s = config.get("scripts", "").strip()
         if s:
-            files += s.split(",")
+            for f in s.split(","):
+                files.append((f, ScriptFile.TYPE_NON_MODULE))
 
         # proj4.js
         if self.settings.isCoordLatLon():    # display coordinates in latitude and longitude format
-            proj4 = "./proj4js/proj4.js"
-            if proj4 not in files:
-                files.append(proj4)
+            files.append(("./proj4js/proj4.js", ScriptFile.TYPE_NON_MODULE))
 
         # animation
         if self.settings.isAnimationEnabled():
-            files.append("./tweenjs/tween.js")
+            files.append(("./tweenjs/tween.js", ScriptFile.TYPE_NON_MODULE))
 
-        # Qgis2threejs.js
-        files.append("./Qgis2threejs.js")
+        script = ""
+        for filepath, type in list(dict.fromkeys(files)):
+            if type == ScriptFile.TYPE_NON_MODULE:
+                script += f'<script defer src="{filepath}"></script>\n'
+
+            else:
+                raise
+
+        return script
+
+    def imports(self):
+        files = []
+
+        if self.settings.isNavigationEnabled():
+            files.append(("three/addons/helpers/ViewHelper.js", ScriptFile.TYPE_CLASS))
+
+        # outline effect
+        if self.settings.useOutlineEffect():
+            files.append(("three/addons/effects/OutlineEffect.js", ScriptFile.TYPE_CLASS))
 
         # layer-specific dependencies
-        wl = pc = True
         for layer in [lyr for lyr in self.settings.layers() if lyr.visible]:
+            objType = layer.properties.get("comboBox_ObjectType")
             if layer.type == LayerType.LINESTRING:
-                if layer.properties.get("comboBox_ObjectType") == "Thick Line" and wl:
-                    files.append("./meshline/THREE.MeshLine.js")
-                    wl = False
-            elif layer.type == LayerType.POINTCLOUD and pc:
-                files.append("./potree-core/potree.min.js")
-                files.append("./pointcloudlayer.js")
-                pc = False
+                if objType == "Thick Line":
+                    files.append(("./meshline/meshline.js", ScriptFile.TYPE_NAMESPACE))
+
+                elif objType == "Box":
+                    files.append(("three/addons/utils/BufferGeometryUtils.js", ScriptFile.TYPE_NAMESPACE))
 
         # model loaders
         for manager in self.modelManagers:
-            for f in manager.scripts():
-                if f not in files:
-                    files.append(f)
+            files += manager.moduleFiles()
 
-        return ['<script src="%s"></script>' % fn for fn in files]
+        script = ""
+        for filepath, type in list(dict.fromkeys(files)):
+            obj = filepath.split("/")[-1].split(".")[0]
+
+            if type == ScriptFile.TYPE_CLASS:
+                script += f'import {{ {obj} }} from "{filepath}";\n'
+
+            elif type == ScriptFile.TYPE_NAMESPACE:
+                script += f'import * as {obj} from "{filepath}";\n'
+
+            else:
+                raise
+
+            script += f'modules.{obj} = {obj};\n'
+
+        return script
+
+    def dependencies(self):
+        with open(pluginDir("web/js/lib/index.json"), "r", encoding="utf-8") as f:
+            libs = json.load(f)
+
+        deps = ["three"]
+
+        config = self.settings.templateConfig()
+        dirs = config.get("dirs", "").strip()
+        if dirs:
+            for d in dirs.split(","):
+                name = d.split(">")[0].split("/")[-1]
+                if name:
+                    deps.append(name)
+
+        if self.settings.isCoordLatLon():
+            deps.append("proj4js")
+
+        if self.settings.isAnimationEnabled():
+            deps.append("tweenjs")
+
+        result = []
+        for lib in dict.fromkeys(deps):
+            if lib in libs:
+                result.append(libs[lib])
+
+            else:
+                logger.warning(f"Library '{lib}' is not defined in web/js/lib/index.json")
+
+        return result
 
     def buildScene(self, settings):
         builder = ThreeJSBuilder(self, self.progress, self.log, isInUiThread=False)
@@ -331,16 +395,19 @@ class ThreeJSExporter(QObject):
         title = js_utils.abchex(self.nextLayerIndex())
 
         if settings.localMode:
-            pathRoot = urlRoot = None
+            assetDestination = None
         else:
-            pathRoot = os.path.join(settings.outputDataDirectory(), title)
-            urlRoot = "./data/{}/{}".format(settings.outputFileTitle(), title)
+            assetDestination = StorageLocation(
+                outputDir=settings.outputDataDirectory(),
+                baseUrl=f"./data/{settings.outputFileTitle()}/",
+                filePrefix=title
+            )
 
         layer = layer.clone()
         layer.opt.allMaterials = True
 
         builder_cls = LayerBuilderFactory.get(layer.type, VectorLayerBuilder)
-        builder = builder_cls(layer, settings, self.imageManager, pathRoot, urlRoot, log=self.log)
+        builder = builder_cls(layer, settings, self.imageManager, assetDestination, log=self.log)
         if builder_cls == VectorLayerBuilder:
             self.modelManagers.append(builder.modelManager)
 
@@ -373,7 +440,6 @@ class BridgeExporterBase:
         self.view.show()
 
         self.controller = Q3DController(parent=None, settings=self.settings, webPage=self.page, offScreen=True)
-        self.controller.conn.setup()
         self.controller.statusMessage.connect(self.logStatusMessage)
 
     def logStatusMessage(self, msg, _timeout):
@@ -519,6 +585,6 @@ class ModelExporter(BridgeExporterBase):
         err = self.buildSceneAndWaitForLoaded(abortSignal=abortSignal)
 
         # save model
-        self.controller.runScript("saveModelAsGLTF('{}')".format(filename.replace("\\", "\\\\")))
+        self.controller.runScript("saveAsGLTF('{}')".format(filename.replace("\\", "\\\\")))
 
         return err

@@ -11,10 +11,9 @@ from qgis.PyQt.QtCore import QObject, pyqtSignal, pyqtSlot
 
 from ..const import LayerType
 from ..exportsettings import ExportSettings, Layer
-from .datamanager import ImageManager
+from .datamanager.image import ImageManager
 from .dem.builder import DEMLayerBuilder
 from .vector.builder import VectorLayerBuilder
-from .pointcloud.builder import PointCloudLayerBuilder
 from ...utils.basic import noop
 from ...utils.js import int_color
 from ...utils.logging import logger
@@ -24,8 +23,7 @@ LayerBuilderFactory = {
     LayerType.DEM: DEMLayerBuilder,
     LayerType.POINT: VectorLayerBuilder,
     LayerType.LINESTRING: VectorLayerBuilder,
-    LayerType.POLYGON: VectorLayerBuilder,
-    LayerType.POINTCLOUD: PointCloudLayerBuilder
+    LayerType.POLYGON: VectorLayerBuilder
 }
 
 
@@ -140,8 +138,7 @@ class ThreeJSBuilder(QObject):
                 "cx": be.center().x(),
                 "cy": be.center().y(),
                 "width": be.width(),
-                "height": be.height(),
-                "rotation": be.rotation()
+                "height": be.height()
             },
             "origin": {
                 "x": mapTo3d.origin.x(),

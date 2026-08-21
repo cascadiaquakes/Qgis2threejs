@@ -4,28 +4,30 @@
 # begin: 2016-02-10
 
 import os
-from datetime import datetime
 
-from qgis.PyQt.QtCore import Qt, QDir, QEvent, QObject, QSettings, QUrl, pyqtSignal, pyqtSlot
+from qgis.PyQt.QtCore import Qt, QDir, QEvent, QObject, QSettings, QTimer, QUrl, pyqtSignal, pyqtSlot
 from qgis.PyQt.QtGui import QColor, QDesktopServices, QIcon
-from qgis.PyQt.QtWidgets import (QAction, QActionGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                                 QFileDialog, QMainWindow, QMenu, QMessageBox, QProgressBar, QStyle, QToolButton)
+from qgis.PyQt.QtWidgets import (
+    QAction, QActionGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QMainWindow, QMenu, QMessageBox, QProgressBar, QStyle, QToolButton
+)
 from qgis.core import Qgis, QgsProject, QgsApplication
 
 from .ipc.ipc_const import Command
 from .webview.const import PreviewState, WebViewType, WebViewMode
-from .proppages import ScenePropertyPage, DEMPropertyPage, VectorPropertyPage, PointCloudPropertyPage
+from .proppages import ScenePropertyPage, DEMPropertyPage, VectorPropertyPage
 from .ui.q3dwindow import Ui_Q3DWindow
 from .ui.propertiesdialog import Ui_PropertiesDialog
 from .webview.webview import getWebViewClass
 from .webview.webviewcontainer import WebViewContainer
-from ..conf import DEBUG_MODE, PLUGIN_NAME, PLUGIN_VERSION, RUN_BLDR_IN_BKGND
-from ..core.const import LayerType, ScriptFile
+from .. import conf
+from ..conf import DEBUG_MODE, ENABLE_TESTING, PLUGIN_NAME, PLUGIN_VERSION, RUN_BLDR_IN_BKGND
+from ..core.const import LayerType
 from ..core.controller.controller import Q3DController
 from ..core.exportsettings import Layer
 from ..core.plugin.pluginmanager import pluginManager
-from ..utils.basic import createUid, pluginDir
-from ..utils.gui import openHelp
+from ..utils.basic import createUid
+from ..utils.gui import openHelp, pluginIcon
 from ..utils.js import hex_color, js_bool
 from ..utils.logging import logger
 
@@ -35,16 +37,18 @@ class Q3DWindow(QMainWindow):
     previewEnabledChanged = pyqtSignal(bool)
 
     def __init__(self, qgisIface, settings, webViewType=WebViewType.WEBENGINE, webViewMode=None, previewEnabled=True):
-        if webViewMode is None:
-            if webViewType == WebViewType.WEBENGINE:
-                webViewMode = WebViewMode.EMBEDDED if os.name == "nt" else WebViewMode.SEPARATE
-            else:
-                webViewMode = WebViewMode.INPROCESS
-
         if webViewType == WebViewType.NONE:
             previewEnabled = False
 
-        super().__init__(parent=qgisIface.mainWindow() if webViewMode != WebViewMode.SEPARATE else None)
+        elif webViewMode is None:
+            if webViewType == WebViewType.WEBENGINE:
+                webViewMode = WebViewMode.EMBEDDED if os.name == "nt" else WebViewMode.SEPARATE
+            elif webViewType == WebViewType.BROWSER:
+                webViewMode = WebViewMode.BROWSER
+            else:
+                webViewMode = WebViewMode.INPROCESS
+
+        super().__init__(parent=None if webViewMode in (WebViewMode.SEPARATE, WebViewMode.BROWSER) else qgisIface.mainWindow())
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
         self.qgisIface = qgisIface
@@ -52,17 +56,18 @@ class Q3DWindow(QMainWindow):
         self.webViewType = webViewType
         self.webViewMode = webViewMode
 
+        self._conns = []
+
         self.lastDir = None
         self.loadIcons()
-        self.setWindowIcon(QIcon(pluginDir("Qgis2threejs.png")))
+        self.setWindowIcon(pluginIcon())
 
         self.ui = Ui_Q3DWindow()
         self.ui.setupUi(self)
+        self.ui.webViewContainer = None
 
         Q3DView = getWebViewClass(webViewType, webViewMode)
-        if webViewType == WebViewType.NONE or webViewMode == WebViewMode.SEPARATE:
-            self.ui.webViewContainer = None
-
+        if webViewType in (WebViewType.NONE, WebViewType.BROWSER) or webViewMode == WebViewMode.SEPARATE:
             webView = Q3DView(parent=self)
             self.setCentralWidget(None)
         else:       # webViewMode: INPROCESS or EMBEDDED
@@ -71,43 +76,60 @@ class Q3DWindow(QMainWindow):
             self.ui.verticalLayout.addWidget(self.ui.webViewContainer)
 
             webView = Q3DView(parent=self.ui.webViewContainer)
-            webView.previewStateChanged.connect(self.ui.webViewContainer.previewStateChanged)
+            self._connect(webView.previewStateChanged, self.ui.webViewContainer.setPreviewState)
 
             self.ui.webViewContainer.setWebView(webView)
 
-        if webViewMode in (WebViewMode.EMBEDDED, WebViewMode.SEPARATE):
-            webView.socketServer.commandReceived.connect(self.commandReceived)
+        self.webView = webView
+        self.webView.setObjectName("webView")
 
-            if webViewMode == WebViewMode.SEPARATE:
-                webView.socketServer.disconnected.connect(self.previewClosed)
+        if webViewMode == WebViewMode.EMBEDDED:
+            self._connect(webView.socketServer.commandReceived, self.commandReceived)
 
-        self.ui.webView = webView
-        self.ui.webView.setObjectName("webView")
-        self.ui.webView.fileDropped.connect(self.fileDropped)
+        elif webViewMode in (WebViewMode.SEPARATE, WebViewMode.BROWSER):
+            self._connect(webView.closed, self._previewClosed)
+
+            if webViewMode == WebViewMode.BROWSER:
+                self._connect([
+                    (webView.socketServer.connected, lambda: self.ui.checkBoxPreview.setEnabled(True)),
+                    (webView.socketServer.disconnected, lambda: self.ui.checkBoxPreview.setEnabled(False))
+                ])
+
+        webView.fileDropped.connect(self.fileDropped)
+
         self.webPage = webView.page()
 
         self.controller = Q3DController(self, settings, self.webPage, useThread=RUN_BLDR_IN_BKGND, enabledAtStart=previewEnabled)
         self.controller.setObjectName("controller")
-        self.controller.statusMessage.connect(self.ui.statusbar.showMessage)
-        self.controller.progressUpdated.connect(self.progress)
-        self.controller.taskManager.allTasksFinalized.connect(self.hideProgress)
+        self._connect([
+            (self.controller.statusMessage, self.ui.statusbar.showMessage),
+            (self.controller.progressUpdated, self.progress),
+            (self.controller.taskManager.allTasksFinalized, self.hideProgress)
+        ])
 
         self._setupMenu(self.ui)
-        self._setupStatusBar(self.ui, previewEnabled, "WebEngine" if webViewType == WebViewType.WEBENGINE else "")
+
+        viewName = ""
+        if webViewType == WebViewType.WEBENGINE:
+            viewName = "WebEngine"
+        elif webViewType == WebViewType.BROWSER:
+            viewName = "Browser"
+        self._setupStatusBar(self.ui, previewEnabled, viewName)
         self.restoreWindowState()
 
-        self.ui.webView.setup(webViewMode=webViewMode, enabledAtStart=previewEnabled)
+        self.webView.setup(webViewMode=webViewMode, enabledAtStart=previewEnabled)
         self.ui.treeView.setup(self, self.icons, settings.layers())
 
-        if webViewType == WebViewType.WEBENGINE:
-            self.controller.conn.setup()
+        if webViewType != WebViewType.NONE:
+            self._connect([
+                (self.webPage.bridge.modelDataReady, self.saveModelData),
+                (self.webPage.bridge.imageReady, self.saveImage),
+                (self.webPage.bridge.statusMessage, self.showStatusMessage),
+                (self.previewEnabledChanged, self.setPreviewEnabled)
+            ])
 
-            self.webPage.bridge.modelDataReady.connect(self.saveModelData)
-            self.webPage.bridge.imageReady.connect(self.saveImage)
-            self.webPage.bridge.statusMessage.connect(self.showStatusMessage)
-
-            webView.devToolsClosed.connect(self.ui.toolButtonConsoleStatus.hide)
-            self.previewEnabledChanged.connect(self.setPreviewEnabled)
+            if webViewType == WebViewType.WEBENGINE:
+                self._connect(webView.devToolsClosed, self.ui.toolButtonConsoleStatus.hide)
         else:
             self.ui.checkBoxPreview.setEnabled(False)
 
@@ -119,11 +141,11 @@ class Q3DWindow(QMainWindow):
         self.isDirty = False        # flag to indicate whether map canvas extent or project has been changed
 
         canvas = qgisIface.mapCanvas()
-        canvas.renderComplete.connect(self.mapCanvasRendered)
-        canvas.extentsChanged.connect(self.setDirty)
-
-        project = QgsProject.instance()
-        project.dirtySet.connect(self.setDirty)
+        self._connect([
+            (canvas.renderComplete, self.mapCanvasRendered),
+            (canvas.extentsChanged, self.setDirty),
+            (QgsProject.instance().dirtySet, self.setDirty)
+        ])
 
         if DEBUG_MODE:
             from ..utils.debug import setupDestructionLogging
@@ -131,6 +153,14 @@ class Q3DWindow(QMainWindow):
 
         self._modelFile = None
         self._saveModelState = None
+        self._dialogs = {}
+
+    def _connect(self, signal, slot=None):
+        if isinstance(signal, (list, tuple)):
+            for sig, slo in signal:
+                self._conns.append(sig.connect(slo))
+        else:
+            self._conns.append(signal.connect(slot))
 
     def commandReceived(self, method, params, payload):
         if method == Command.EMBED_WND:
@@ -140,12 +170,14 @@ class Q3DWindow(QMainWindow):
         try:
             self.controller.close()
 
-            # disconnect signals
-            self.qgisIface.mapCanvas().renderComplete.disconnect(self.mapCanvasRendered)
-            self.controller.conn.teardown()
+            if self.ui.webViewContainer:
+                self.ui.webViewContainer.setPreviewState(PreviewState.Disabled)
 
-            if self.webViewType == WebViewType.WEBENGINE:
-                self.webPage.jsErrorWarning.disconnect(self.showConsoleStatusIcon)
+            # disconnect signal-slot connections
+            for conn in self._conns:
+                self.disconnect(conn)
+
+            self.controller.teardownConnections()
 
             # save export settings to a settings file
             self.settings.setAnimationData(self.ui.animationPanel.data())
@@ -156,6 +188,9 @@ class Q3DWindow(QMainWindow):
             # safely stop worker thread
             self.controller.teardown()
 
+            # close preview
+            self.webView.stopPreview()
+
             # close dialogs
             for dlg in self.findChildren(QDialog):
                 dlg.close()
@@ -163,13 +198,13 @@ class Q3DWindow(QMainWindow):
             # break circular references
             self.ui.animationPanel.teardown()
             self.ui.treeView.teardown()
-            self.ui.webView.teardown()
+            self.webView.teardown()
 
         except Exception as e:
             import traceback
             logger.error(traceback.format_exc())
 
-            self.qgisIface.messageBar().pushMessage("Qgis2threejs Error", str(e), level=Qgis.Warning)
+            self.qgisIface.messageBar().pushMessage("Qgis2threejs Error", str(e), level=Qgis.MessageLevel.Warning)
 
         QMainWindow.closeEvent(self, event)
 
@@ -192,8 +227,8 @@ class Q3DWindow(QMainWindow):
             LayerType.DEM: QgsApplication.getThemeIcon("mIconRaster.svg"),
             LayerType.POINT: QgsApplication.getThemeIcon("mIconPointLayer.svg"),
             LayerType.LINESTRING: QgsApplication.getThemeIcon("mIconLineLayer.svg"),
-            LayerType.POLYGON: QgsApplication.getThemeIcon("mIconPolygonLayer.svg"),
-            LayerType.POINTCLOUD: QgsApplication.getThemeIcon("mIconPointCloudLayer.svg")
+            LayerType.POLYGON: QgsApplication.getThemeIcon("mIconPolygonLayer.svg")
+            # LayerType.POINTCLOUD: QgsApplication.getThemeIcon("mIconPointCloudLayer.svg")
         }
 
     def _setupMenu(self, ui):
@@ -214,7 +249,6 @@ class Q3DWindow(QMainWindow):
         ui.actionPluginSettings.triggered.connect(self.pluginSettings)
         ui.actionSceneSettings.triggered.connect(self.showScenePropertiesDialog)
         ui.actionAddPlane.triggered.connect(self.addPlane)
-        ui.actionAddPointCloudLayer.triggered.connect(self.showAddPointCloudLayerDialog)
         ui.actionGroupCamera.triggered.connect(self.cameraChanged)
         ui.actionNavigationWidget.toggled.connect(self.navStateChanged)
         ui.actionNorthArrow.triggered.connect(self.showNorthArrowDialog)
@@ -226,30 +260,38 @@ class Q3DWindow(QMainWindow):
         ui.actionSendFeedback.triggered.connect(self.sendFeedback)
         ui.actionVersion.triggered.connect(self.about)
 
-        if self.webViewType == WebViewType.WEBENGINE:
+        if self.webViewType != WebViewType.NONE:
             ui.actionSaveAsImage.triggered.connect(self.saveAsImage)
             ui.actionSaveAsGLTF.triggered.connect(self.saveAsGLTF)
+            ui.actionSaveAsJSON.triggered.connect(self.saveAsJSON)
             ui.actionReload.triggered.connect(self.reloadPage)
             ui.actionResetCameraPosition.triggered.connect(self.controller.resetCameraState)
-            ui.actionDevTools.triggered.connect(ui.webView.showDevTools)
-            ui.actionGraphicsInfo.triggered.connect(ui.webView.showGPUInfo)
+
+        if self.webViewType == WebViewType.WEBENGINE:
+            ui.actionDevTools.triggered.connect(self.webView.showDevTools)
+            ui.actionGraphicsInfo.triggered.connect(self.webView.showGPUInfo)
+        else:
+            ui.actionDevTools.setEnabled(False)
+            ui.actionGraphicsInfo.setEnabled(False)
 
         self.alwaysOnTopToggled(False)
 
-        if DEBUG_MODE and self.webViewType == WebViewType.WEBENGINE:
+        if DEBUG_MODE or ENABLE_TESTING:
             ui.menuTestDebug = QMenu(ui.menubar)
             ui.menuTestDebug.setTitle("Test&&&Debug")
             ui.menubar.addAction(ui.menuTestDebug.menuAction())
 
-            ui.actionTest = QAction(self)
-            ui.actionTest.setText("Run Test")
-            ui.menuTestDebug.addAction(ui.actionTest)
-            ui.actionTest.triggered.connect(self.runTest)
+            if ENABLE_TESTING:
+                ui.actionTest = QAction(self)
+                ui.actionTest.setText("Run Test")
+                ui.menuTestDebug.addAction(ui.actionTest)
+                ui.actionTest.triggered.connect(self.runTest)
 
-            ui.actionJSInfo = QAction(self)
-            ui.actionJSInfo.setText("three.js Info...")
-            ui.menuTestDebug.addAction(ui.actionJSInfo)
-            ui.actionJSInfo.triggered.connect(ui.webView.showJSInfo)
+            if self.webViewType != WebViewType.NONE:
+                ui.actionJSInfo = QAction(self)
+                ui.actionJSInfo.setText("three.js Info...")
+                ui.menuTestDebug.addAction(ui.actionJSInfo)
+                ui.actionJSInfo.triggered.connect(self.showJSInfo)
 
     def _setupStatusBar(self, ui, previewEnabled=True, viewName=""):
         w = ui.progressBar = QProgressBar(ui.statusbar)
@@ -266,16 +308,18 @@ class Q3DWindow(QMainWindow):
         w.toggled.connect(self.previewEnabledChanged)
         ui.statusbar.addPermanentWidget(w)
 
-        if self.webViewType == WebViewType.WEBENGINE:
+        if self.webViewType != WebViewType.NONE:
             w = ui.toolButtonConsoleStatus = QToolButton(ui.statusbar)
             w.setObjectName("toolButtonConsoleStatus")
             w.setToolTip("Click this button to open the developer tools.")
             w.hide()
-            w.clicked.connect(self.ui.webView.showDevTools)
+            w.clicked.connect(self.webView.showDevTools)
             ui.statusbar.addPermanentWidget(w)
 
-            self.webPage.loadStarted.connect(ui.toolButtonConsoleStatus.hide)
-            self.webPage.jsErrorWarning.connect(self.showConsoleStatusIcon)
+            self._connect([
+                (self.webPage.loadStarted, ui.toolButtonConsoleStatus.hide),
+                (self.webPage.jsErrorWarning, self.onJSErrorWarning)
+            ])
 
     def restoreWindowState(self):
         # restore window geometry and dockwidget layout
@@ -287,7 +331,7 @@ class Q3DWindow(QMainWindow):
         self.restoreState(settings.value(f"state{suffix}", b""))
 
         if self.webViewMode == WebViewMode.SEPARATE:
-            self.ui.webView.previewWndGeometry = settings.value(f"preview{suffix}", {})
+            self.webView.previewWndGeometry = settings.value(f"preview{suffix}", {})
 
         settings.endGroup()
 
@@ -300,19 +344,23 @@ class Q3DWindow(QMainWindow):
         settings.setValue(f"geometry{suffix}", self.saveGeometry())
         settings.setValue(f"state{suffix}", self.saveState())
 
-        if self.webViewMode == WebViewMode.SEPARATE and self.ui.webView.previewWndGeometry:
-            settings.setValue(f"preview{suffix}", self.ui.webView.previewWndGeometry)
+        if self.webViewMode == WebViewMode.SEPARATE and self.webView.previewWndGeometry:
+            settings.setValue(f"preview{suffix}", self.webView.previewWndGeometry)
 
         settings.endGroup()
 
-    def showConsoleStatusIcon(self, is_error):
-        if self.ui.toolButtonConsoleStatus.isVisible() and not is_error:
-            # do not replace error icon with warning icon
-            return
-
-        if is_error:
+    def onJSErrorWarning(self, isError, message, lineNumber, sourceID):
+        msg = f"{sourceID.split('/')[-1]}:{lineNumber} {message}"
+        if isError:
+            logger.error(msg)
             icon = QgsApplication.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxCritical)
         else:
+            logger.warning(msg)
+
+            # do not replace error icon with warning icon
+            if self.ui.toolButtonConsoleStatus.isVisible():
+                return
+
             if os.name == "nt":
                 icon = QgsApplication.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning)
             else:
@@ -324,17 +372,23 @@ class Q3DWindow(QMainWindow):
     def setPreviewEnabled(self, enabled):
         if not enabled:
             self.controller.abort()
+
         self.controller.enabled = enabled
 
-        self.ui.webView.setPreviewEnabled(enabled)
+        self.webView.setPreviewEnabled(enabled)
 
         ui = self.ui
-        for obj in [ui.menuSaveAs, ui.actionReload, ui.actionResetCameraPosition,
-                    ui.actionDevTools, ui.actionUsage, ui.actionGraphicsInfo]:
-            obj.setEnabled(enabled)
+        items = [ui.menuSaveAs, ui.actionReload, ui.actionResetCameraPosition, ui.actionUsage]
 
-    def previewClosed(self):
+        if self.webViewType == WebViewType.WEBENGINE:
+            items += [ui.actionDevTools, ui.actionGraphicsInfo]
+
+        for item in items:
+            item.setEnabled(enabled)
+
+    def _previewClosed(self):
         self.ui.checkBoxPreview.setChecked(False)
+        self.ui.checkBoxPreview.setEnabled(True)
 
     def runScript(self, string, message="", sourceID="Q3DWindow.py", callback=None, wait=False):
         return self.webPage.runScript(string, message, sourceID, callback, wait)
@@ -366,10 +420,47 @@ class Q3DWindow(QMainWindow):
     def setDirty(self):
         self.isDirty = True
 
+    def _getManagedDialog(self, key):
+        return self._dialogs.get(key)
+
+    def _clearManagedDialog(self, key):
+        self._dialogs[key] = None
+
+    def _setManagedDialog(self, key, dialog):
+        self._dialogs[key] = dialog
+        dialog.destroyed.connect(lambda _=None: self._clearManagedDialog(key))
+
+    def _focusManagedDialog(self, key, beforeShow=None):
+        dialog = self._getManagedDialog(key)
+        if dialog is None:
+            return None
+
+        try:
+            if beforeShow:
+                beforeShow(dialog)
+
+            dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
+            return dialog
+
+        except RuntimeError:
+            self._clearManagedDialog(key)
+            return None
+
     # layer tree view
     def showLayerPropertiesDialog(self, layer, tab=0):
+        def setTab(dlg):
+            if hasattr(dlg.page, "tabWidget"):
+                dlg.page.tabWidget.setCurrentIndex(tab)
+
+        dialog = self._focusManagedDialog(layer.layerId, beforeShow=setTab)
+        if dialog:
+            return dialog
+
         dialog = PropertiesDialog(self, self.settings, self.qgisIface)
         dialog.propertiesAccepted.connect(self.updateLayerProperties)
+        self._setManagedDialog(layer.layerId, dialog)
 
         dialog.showLayerProperties(layer, tab)
         return dialog
@@ -393,7 +484,7 @@ class Q3DWindow(QMainWindow):
 
             self.controller.taskManager.addBuildLayerTask(layer)
 
-            if layer.properties.get("materials") != orig_layer.properties.get("materials"):
+            if layer.properties.get("materials") != orig_layer.properties.get("materials") or layer.properties.get("mtlId") != orig_layer.properties.get("mtlId"):
                 self.ui.treeView.updateLayerMaterials(item, layer)
                 self.ui.animationPanel.tree.materialChanged(layer)
 
@@ -404,21 +495,23 @@ class Q3DWindow(QMainWindow):
 
     def fileDropped(self, urls):
         for url in urls:
-            filename = url.fileName()
-            if filename in ("cloud.js", "ept.json"):
-                self.addPointCloudLayer(url.toString())
-            else:
-                self.runScript(f"loadModel('{url.toString()}')")
+            self.runScript(f"loadModel('{url.toString()}')")
 
     # File menu
     def exportToWeb(self):
         from .exportdialog import ExportToWebDialog
 
+        dialog = self._focusManagedDialog("exportToWeb")
+        if dialog:
+            return dialog
+
         self.settings.setAnimationData(self.ui.animationPanel.data())
 
         dialog = ExportToWebDialog(self, self.settings, self.controller)
+        self._setManagedDialog("exportToWeb", dialog)
         dialog.show()
         dialog.exec()
+        return dialog
 
     def saveAsImage(self):
         if not self.ui.checkBoxPreview.isChecked():
@@ -444,26 +537,28 @@ class Q3DWindow(QMainWindow):
             image.save(filename)
             self.ui.statusbar.showMessage("Image has been saved to file.", 5000)
 
-    def saveAsGLTF(self):
+    def saveScene(self, name, filter_str, script_func):
+        title = f"Save Current Scene as {name}"
         if not self.ui.checkBoxPreview.isChecked():
-            QMessageBox.warning(self, "Save Current Scene as glTF", "You need to enable the preview to use this function.")
+            QMessageBox.warning(self, title, "You need to enable the preview to use this function.")
             return
 
-        filename, _ = QFileDialog.getSaveFileName(self, self.tr("Save Current Scene as glTF"),
+        filename, _ = QFileDialog.getSaveFileName(self, title,
                                                   self.lastDir or QDir.homePath(),
-                                                  "glTF files (*.gltf);;Binary glTF files (*.glb)")
+                                                  filter_str)
         if not filename:
             return
 
-        def saveModel():
-            self.runScript("saveModelAsGLTF('{}')".format(filename.replace("\\", "\\\\")))
-            self.ui.statusbar.clearMessage()
-
-        _, ext = os.path.splitext(filename)
-        self.ui.statusbar.showMessage(f"Exporting current scene to a {ext} file...")
-        self.webPage.loadScriptFile(ScriptFile.GLTFEXPORTER, callback=saveModel)
+        fn = filename.replace("\\", "\\\\")
+        self.runScript(f"{script_func}('{fn}')")
 
         self.lastDir = os.path.dirname(filename)
+
+    def saveAsGLTF(self):
+        self.saveScene("glTF", "glTF files (*.gltf);;Binary glTF files (*.glb)", "saveAsGLTF")
+
+    def saveAsJSON(self):
+        self.saveScene("three.js JSON", "JSON files (*.json)", "saveAsJSON")
 
     # @pyqtSlot(bytes, str, bool, bool)     # connected to bridge.modelDataReady signal
     def saveModelData(self, data, filename, is_first, is_last):
@@ -485,7 +580,10 @@ class Q3DWindow(QMainWindow):
                 self._modelFile = None
 
                 if self._saveModelState == SAVING:
-                    QMessageBox.information(self, "Save Scene As glTF", "Successfully saved model data: " + filename)
+                    def showMessage():
+                        QMessageBox.information(self, "Save Scene As glTF", "Successfully saved model data: " + filename)
+                    QTimer.singleShot(0, showMessage)
+
                 self._saveModelState = None
                 return
 
@@ -561,8 +659,13 @@ class Q3DWindow(QMainWindow):
 
     # Scene menu
     def showScenePropertiesDialog(self):
+        dialog = self._focusManagedDialog("sceneProperties")
+        if dialog:
+            return dialog
+
         dialog = PropertiesDialog(self, self.settings, self.qgisIface)
         dialog.propertiesAccepted.connect(self.updateSceneProperties)
+        self._setManagedDialog("sceneProperties", dialog)
         dialog.showSceneProperties()
         return dialog
 
@@ -604,28 +707,6 @@ class Q3DWindow(QMainWindow):
         item = self.ui.treeView.addLayer(layer)
         self.ui.treeView.updateLayerMaterials(item, layer)
 
-    def showAddPointCloudLayerDialog(self):
-        dialog = AddPointCloudLayerDialog(self)
-        if dialog.exec():
-            url = dialog.ui.lineEdit_Source.text()
-            self.addPointCloudLayer(url)
-
-    def addPointCloudLayer(self, url):
-        try:
-            name = url.split("/")[-2]
-        except IndexError:
-            name = "No name"
-
-        layerId = "pc:" + name + datetime.now().strftime("%y%m%d%H%M%S")
-        properties = {"url": url}
-
-        layer = Layer(layerId, name, LayerType.POINTCLOUD, properties, visible=True)
-
-        self.settings.addLayer(layer)
-        self.controller.taskManager.addBuildLayerTask(layer)
-
-        self.ui.treeView.addLayer(layer)
-
     def reloadPage(self):
         self.controller.abort()
         self.controller.taskManager.addReloadPageTask(force_reload=True)
@@ -642,16 +723,28 @@ class Q3DWindow(QMainWindow):
         self.runScript(f"setNavigationEnabled({js_bool(enabled)})")
 
     def showNorthArrowDialog(self):
+        dialog = self._focusManagedDialog("northArrow")
+        if dialog:
+            return dialog
+
         dialog = NorthArrowDialog(self, self.settings.widgetProperties("NorthArrow"))
         dialog.propertiesAccepted.connect(lambda p: self.updateWidgetProperties("NorthArrow", p))
+        self._setManagedDialog("northArrow", dialog)
         dialog.show()
         dialog.exec()
+        return dialog
 
     def showHFLabelDialog(self):
+        dialog = self._focusManagedDialog("hfLabel")
+        if dialog:
+            return dialog
+
         dialog = HFLabelDialog(self, self.settings.widgetProperties("Label"))
         dialog.propertiesAccepted.connect(lambda p: self.updateWidgetProperties("Label", p))
+        self._setManagedDialog("hfLabel", dialog)
         dialog.show()
         dialog.exec()
+        return dialog
 
     def updateWidgetProperties(self, name, properties):
         self.settings.setWidgetProperties(name, properties)
@@ -680,8 +773,12 @@ class Q3DWindow(QMainWindow):
 
     # Dev menu
     def runTest(self):
+        conf.IS_TESTING = True
+
         from ..tests.gui.test_gui import runTest
         runTest(self)
+
+        conf.IS_TESTING = False
 
     def showJSInfo(self):
         def showInfo(info):
@@ -713,12 +810,8 @@ class PropertiesDialog(QDialog):
         self.restoreGeometry(settings.value("/Qgis2threejs/propdlg/geometry", b""))
 
     def closeEvent(self, event):
-        try:
-            # save dialog geometry
-            settings = QSettings()
-            settings.setValue("/Qgis2threejs/propdlg/geometry", self.saveGeometry())
-        except:
-            pass
+        settings = QSettings()
+        settings.setValue("/Qgis2threejs/propdlg/geometry", self.saveGeometry())
 
         QDialog.closeEvent(self, event)
 
@@ -726,9 +819,6 @@ class PropertiesDialog(QDialog):
         self.layer = layer.clone()      # create a copy of Layer object
         if self.layer.type == LayerType.DEM:
             self.page = DEMPropertyPage(self, self.layer, self.settings, self.qgisIface.mapCanvas().mapSettings())
-
-        elif self.layer.type == LayerType.POINTCLOUD:
-            self.page = PointCloudPropertyPage(self, self.layer)
 
         else:
             self.page = VectorPropertyPage(self, self.layer, self.settings)
@@ -741,22 +831,24 @@ class PropertiesDialog(QDialog):
 
     def buttonClicked(self, button):
         role = self.ui.buttonBox.buttonRole(button)
-        if role in [QDialogButtonBox.ButtonRole.AcceptRole, QDialogButtonBox.ButtonRole.ApplyRole]:
-            if isinstance(self.page, ScenePropertyPage):
-                self.propertiesAccepted.emit(self.page.properties())
-            else:
-                nw = self.page.lineEdit_Name
-                self.layer.name = nw.text().strip() or nw.placeholderText()
-                self.layer.properties = self.page.properties()
-                self.propertiesAccepted.emit(self.layer)
+        match role:
+            case QDialogButtonBox.ButtonRole.AcceptRole | QDialogButtonBox.ButtonRole.ApplyRole:
+                if isinstance(self.page, ScenePropertyPage):
+                    self.propertiesAccepted.emit(self.page.properties())
 
-                if role == QDialogButtonBox.ButtonRole.ApplyRole:
-                    self.setLayerDialogTitle(self.layer)
+                else:
+                    nw = self.page.lineEdit_Name
+                    self.layer.name = nw.text().strip() or nw.placeholderText()
+                    self.layer.properties = self.page.properties()
+                    self.propertiesAccepted.emit(self.layer)
 
-        elif role == QDialogButtonBox.ButtonRole.HelpRole:
-            pageName = type(self.page).__name__.replace("PropertyPage", "").lower()
-            tab = self.page.tabWidget.currentIndex() if hasattr(self.page, "tabWidget") else ""
-            openHelp(f"dlg={pageName}&tab={tab}")
+                    if role == QDialogButtonBox.ButtonRole.ApplyRole:
+                        self.setLayerDialogTitle(self.layer)
+
+            case QDialogButtonBox.ButtonRole.HelpRole:
+                pageName = type(self.page).__name__.replace("PropertyPage", "").lower()
+                tab = self.page.tabWidget.currentIndex() if hasattr(self.page, "tabWidget") else ""
+                openHelp(f"dlg={pageName}&tab={tab}")
 
     def showLayerProperties(self, layer, tab=0):
         self.setLayerDialogTitle(layer)
@@ -809,13 +901,15 @@ class NorthArrowDialog(QDialog):
 
     def buttonClicked(self, button):
         role = self.ui.buttonBox.buttonRole(button)
-        if role in [QDialogButtonBox.ButtonRole.AcceptRole, QDialogButtonBox.ButtonRole.ApplyRole]:
-            self.propertiesAccepted.emit({
-                "visible": self.ui.groupBox.isChecked(),
-                "color": hex_color(self.ui.colorButton.color().name(), prefix="0x")
-            })
-        elif role == QDialogButtonBox.ButtonRole.HelpRole:
-            openHelp("dlg=northarrow")
+        match role:
+            case QDialogButtonBox.ButtonRole.AcceptRole | QDialogButtonBox.ButtonRole.ApplyRole:
+                self.propertiesAccepted.emit({
+                    "visible": self.ui.groupBox.isChecked(),
+                    "color": hex_color(self.ui.colorButton.color().name(), prefix="0x")
+                })
+
+            case QDialogButtonBox.ButtonRole.HelpRole:
+                openHelp("dlg=northarrow")
 
 
 class HFLabelDialog(QDialog):
@@ -836,34 +930,12 @@ class HFLabelDialog(QDialog):
 
     def buttonClicked(self, button):
         role = self.ui.buttonBox.buttonRole(button)
-        if role in [QDialogButtonBox.ButtonRole.AcceptRole, QDialogButtonBox.ButtonRole.ApplyRole]:
-            self.propertiesAccepted.emit({"Header": self.ui.textEdit_Header.toPlainText(),
-                                          "Footer": self.ui.textEdit_Footer.toPlainText()})
-        elif role == QDialogButtonBox.ButtonRole.HelpRole:
-            openHelp("dlg=hflabel")
+        match role:
+            case QDialogButtonBox.ButtonRole.AcceptRole | QDialogButtonBox.ButtonRole.ApplyRole:
+                self.propertiesAccepted.emit({
+                    "Header": self.ui.textEdit_Header.toPlainText(),
+                    "Footer": self.ui.textEdit_Footer.toPlainText()
+                })
 
-
-class AddPointCloudLayerDialog(QDialog):
-
-    def __init__(self, parent):
-        super().__init__(parent)
-
-        from .ui.addpclayerdialog import Ui_AddPointCloudLayerDialog
-        self.ui = Ui_AddPointCloudLayerDialog()
-        self.ui.setupUi(self)
-        self.ui.pushButton_Browse.clicked.connect(self.browseClicked)
-        self.ui.buttonBox.helpRequested.connect(self.helpClicked)
-
-    def browseClicked(self):
-        url = self.ui.lineEdit_Source.text()
-        if url.startswith("file:"):
-            directory = QUrl(url).toLocalFile()
-        else:
-            directory = QDir.homePath()
-        filterString = "All supported files (cloud.js ept.json);;Potree format (cloud.js);;Entwine Point Tile format (ept.json)"
-        filename, _ = QFileDialog.getOpenFileName(self, "Select a Potree supported file", directory, filterString)
-        if filename:
-            self.ui.lineEdit_Source.setText(QUrl.fromLocalFile(filename).toString())
-
-    def helpClicked(self):
-        openHelp("dlg=addpc")
+            case QDialogButtonBox.ButtonRole.HelpRole:
+                openHelp("dlg=hflabel")
