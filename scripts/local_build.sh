@@ -9,10 +9,30 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 PLUGINNAME=Qgis2threejs
 ZIPNAME=${PLUGINNAME}.zip
+STAGING_DIR="$(mktemp -d)"
+
+cleanup() {
+  rm -rf "${STAGING_DIR}"
+}
+trap cleanup EXIT
 
 cd "$REPO_ROOT"
 
 echo "${PLUGINNAME} local build started from: $REPO_ROOT"
+
+# esbuild requires Node.js 18 or newer. Check this before npm emits a less
+# helpful ES-module syntax error when an older system Node.js is installed.
+if ! command -v node >/dev/null 2>&1; then
+  echo "Error: Node.js is not installed. Install Node.js 18 or newer."
+  exit 1
+fi
+
+NODE_MAJOR="$(node -p 'Number(process.versions.node.split(".")[0])')"
+if [ "${NODE_MAJOR}" -lt 18 ]; then
+  echo "Error: Node.js 18 or newer is required (found $(node --version))."
+  echo "Upgrade Node.js in this environment, reinstall dependencies, and retry."
+  exit 1
+fi
 
 # Clean up
 echo "Removing old zip and pyc files"
@@ -20,7 +40,7 @@ rm -f "${ZIPNAME}"
 find . -name "*.pyc" -delete
 
 # Prompt user
-echo "[Check] js/Qgis2threejs.js version updated?"
+echo "[Check] web viewer source updated?"
 echo "[Check] PLUGIN_VERSION and PLUGIN_VERSION_INT in conf.py updated?"
 echo -n "[Check] metadata.txt version updated? [y/n]... "
 read ret
@@ -33,9 +53,22 @@ fi
 echo "Setting DEBUG_MODE = 0 in conf.py"
 sed -i 's/DEBUG_MODE = ./DEBUG_MODE = 0/' conf.py
 
-# Create zip using git archive
-echo "Creating ${ZIPNAME} using git archive"
-git archive --prefix="${PLUGINNAME}/" -o "${ZIPNAME}" HEAD
+# Build the TypeScript viewer. The generated web/js/dist directory is ignored by
+# Git, so it must be built and added to the package explicitly.
+echo "Building web viewer"
+npm run build
+
+# Copy the current versions of tracked files instead of archiving HEAD. This
+# ensures that local, uncommitted edits (for example metadata.txt) are included.
+echo "Staging current working tree"
+mkdir -p "${STAGING_DIR}/${PLUGINNAME}"
+git ls-files -z | tar --null --files-from=- -cf - | tar -xf - -C "${STAGING_DIR}/${PLUGINNAME}"
+
+mkdir -p "${STAGING_DIR}/${PLUGINNAME}/web/js"
+cp -R web/js/dist "${STAGING_DIR}/${PLUGINNAME}/web/js/"
+
+echo "Creating ${ZIPNAME} from current tracked files"
+(cd "${STAGING_DIR}" && zip -qr "${REPO_ROOT}/${ZIPNAME}" "${PLUGINNAME}")
 
 echo "Created ${ZIPNAME}"
 ls -lh "${ZIPNAME}"

@@ -4,14 +4,17 @@
 name=Qgis2threejs
 qgisMinimumVersion=4.0
 qgisMaximumVersion=4.99
-description=3D map visualization and web export powered by three.js JavaScript library
-about=This plugin visualizes DEM and vector data in 3D within web browsers. You can easily create various 3D objects, generate files for web publishing, and export 3D models in glTF format for 3DCG or 3D printing.
+description=Qgis2threejs derivative with automatic UV mapping and textured-polygon additions
+about=This plugin is derived from the original Qgis2threejs plugin by Minoru Akagi. It retains Qgis2threejs's 3D map visualization, web publishing, and glTF export features while adding automatic UV mapping, texture-image support for polygons, and optional reversed UV orientation. The original project is available at https://github.com/minorua/Qgis2threejs.
 version=3.1.2
-author=Minoru Akagi
+author=Minoru Akagi (original Qgis2threejs); Loic Bachelot (UV mapping additions)
 email=akaginch@gmail.com
 
 # Optional items:
 changelog=
+    - Added texture-image support and automatic UV mapping for polygons
+    - Added an option to reverse polygon UV orientation
+    - Derived from the original Qgis2threejs project by Minoru Akagi
     - Fixed bandit security warnings (#426)
     - Fixed remaining Qt6 enum compatibility issues (#427)
 
@@ -40,12 +43,12 @@ changelog=
     - Fixed an error that occurred when interrupting the layer build process
 
 # tags are comma separated with spaces allowed
-tags=3D,terrain,web,DEM,glTF,AR,narrative,story,animation
+tags=3D,terrain,web,DEM,glTF,AR,narrative,story,animation,UV,textures
 
 category=Web
-homepage=https://github.com/minorua/Qgis2threejs
-tracker=https://github.com/minorua/Qgis2threejs/issues
-repository=https://github.com/minorua/Qgis2threejs
+homepage=https://github.com/cascadiaquakes/Qgis2threejs
+tracker=https://github.com/cascadiaquakes/Qgis2threejs/issues
+repository=https://github.com/cascadiaquakes/Qgis2threejs
 icon=web/Qgis2threejs.png
 experimental=False
 
