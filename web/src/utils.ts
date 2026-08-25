@@ -102,29 +102,75 @@ export const setBufferGeometryAutoUV = (geom: THREE.BufferGeometry, reverseUV = 
 	const position = geom.getAttribute("position");
 	if (!position) return;
 
-	const vertices = position.array;
 	const vertexCount = position.count;
-	let minX = Infinity, maxX = -Infinity;
-	let minY = Infinity, maxY = -Infinity;
+	const index = geom.getIndex();
+	const a = new THREE.Vector3();
+	const b = new THREE.Vector3();
+	const c = new THREE.Vector3();
+	const normal = new THREE.Vector3();
 
-	for (let i = 0; i < vertexCount; i++) {
-		const x = vertices[i * 3];
-		const y = vertices[i * 3 + 1];
-		minX = Math.min(minX, x);
-		maxX = Math.max(maxX, x);
-		minY = Math.min(minY, y);
-		maxY = Math.max(maxY, y);
+	// Find a non-degenerate triangle and use its plane for the projection.
+	// Polygon meshes are planar, but the first indexed triangle can occasionally
+	// be degenerate after tessellation.
+	const indexCount = index ? index.count : vertexCount;
+	for (let i = 0; i + 2 < indexCount; i += 3) {
+		const ai = index ? index.getX(i) : i;
+		const bi = index ? index.getX(i + 1) : i + 1;
+		const ci = index ? index.getX(i + 2) : i + 2;
+
+		a.fromBufferAttribute(position, ai);
+		b.fromBufferAttribute(position, bi);
+		c.fromBufferAttribute(position, ci);
+		normal.crossVectors(b.sub(a), c.sub(a));
+
+		if (normal.lengthSq() > 1e-12) {
+			normal.normalize();
+			break;
+		}
 	}
 
-	const width = maxX - minX || 1;
-	const height = maxY - minY || 1;
+	const uAxis = new THREE.Vector3(1, 0, 0);
+	const vAxis = new THREE.Vector3(0, 1, 0);
+
+	if (normal.lengthSq() > 0 && Math.abs(normal.z) < 0.999) {
+		// U follows the horizontal direction within the polygon plane. V is
+		// the in-plane vertical direction, so cross-section images stay upright.
+		uAxis.crossVectors(new THREE.Vector3(0, 0, 1), normal).normalize();
+		vAxis.crossVectors(normal, uAxis).normalize();
+
+		// Keep the orientation deterministic regardless of triangle winding.
+		if ((Math.abs(uAxis.x) >= Math.abs(uAxis.y) && uAxis.x < 0) ||
+			(Math.abs(uAxis.x) < Math.abs(uAxis.y) && uAxis.y < 0)) {
+			uAxis.negate();
+		}
+		if (vAxis.z < 0) vAxis.negate();
+	}
+
+	const origin = new THREE.Vector3().fromBufferAttribute(position, 0);
+	const point = new THREE.Vector3();
+	let minU = Infinity, maxU = -Infinity;
+	let minV = Infinity, maxV = -Infinity;
+
+	for (let i = 0; i < vertexCount; i++) {
+		point.fromBufferAttribute(position, i).sub(origin);
+		const u = point.dot(uAxis);
+		const v = point.dot(vAxis);
+		minU = Math.min(minU, u);
+		maxU = Math.max(maxU, u);
+		minV = Math.min(minV, v);
+		maxV = Math.max(maxV, v);
+	}
+
+	const width = maxU - minU || 1;
+	const height = maxV - minV || 1;
 	const uvs = new Float32Array(vertexCount * 2);
 
 	for (let i = 0; i < vertexCount; i++) {
-		const normX = (vertices[i * 3] - minX) / width;
-		const normY = (vertices[i * 3 + 1] - minY) / height;
-		uvs[i * 2] = reverseUV ? normY : 1 - normY;
-		uvs[i * 2 + 1] = normX;
+		point.fromBufferAttribute(position, i).sub(origin);
+		const u = (point.dot(uAxis) - minU) / width;
+		const v = (point.dot(vAxis) - minV) / height;
+		uvs[i * 2] = reverseUV ? 1 - u : u;
+		uvs[i * 2 + 1] = v;
 	}
 
 	geom.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));

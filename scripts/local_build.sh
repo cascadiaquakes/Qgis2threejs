@@ -68,7 +68,18 @@ mkdir -p "${STAGING_DIR}/${PLUGINNAME}/web/js"
 cp -R web/js/dist "${STAGING_DIR}/${PLUGINNAME}/web/js/"
 
 echo "Creating ${ZIPNAME} from current tracked files"
-(cd "${STAGING_DIR}" && zip -qr "${REPO_ROOT}/${ZIPNAME}" "${PLUGINNAME}")
+if command -v zip >/dev/null 2>&1; then
+  (cd "${STAGING_DIR}" && zip -qr "${REPO_ROOT}/${ZIPNAME}" "${PLUGINNAME}")
+elif command -v powershell.exe >/dev/null 2>&1 && command -v cygpath >/dev/null 2>&1; then
+  # Git Bash for Windows does not include zip by default.
+  STAGED_PLUGIN_WIN="$(cygpath -w "${STAGING_DIR}/${PLUGINNAME}")"
+  ZIP_PATH_WIN="$(cygpath -w "${REPO_ROOT}/${ZIPNAME}")"
+  powershell.exe -NoProfile -NonInteractive -Command \
+    "Compress-Archive -LiteralPath '${STAGED_PLUGIN_WIN}' -DestinationPath '${ZIP_PATH_WIN}' -Force"
+else
+  echo "Error: neither zip nor Windows PowerShell Compress-Archive is available."
+  exit 1
+fi
 
 echo "Created ${ZIPNAME}"
 ls -lh "${ZIPNAME}"

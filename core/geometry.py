@@ -398,16 +398,20 @@ class TINGeometry(PolygonGeometry):
 
         # triangulation
         tes = QgsTessellator()
+        if Qgis.QGIS_VERSION_INT < 40200:
+            # QGIS 4.0 defaults to the legacy Y-up layout [x, z, -y].
+            # QGIS 4.2 and later always output Z-up coordinates.
+            tes.setOutputZUp(True)
         tes.setTriangulationAlgorithm(Qgis.TriangulationAlgorithm.Earcut)
 
         for poly in cls.singleGeometries(g):
             tes.addPolygon(poly, 0)
 
-        fv = memoryview(tes.vertexBuffer()).cast("f")    # [x0, z0, -y0, ...]
+        fv = memoryview(tes.vertexBuffer()).cast("f")    # [x0, y0, z0, ...]
         floats_per_vertex = tes.stride() // 4            # stride = n * sizeof( float )
 
         verts = [
-            v_func(fv[i], -fv[i + 2], fv[i + 1])
+            v_func(fv[i], fv[i + 1], fv[i + 2])
             for i in range(0, len(fv), floats_per_vertex)
         ]
 
