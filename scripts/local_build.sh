@@ -35,9 +35,8 @@ if [ "${NODE_MAJOR}" -lt 18 ]; then
 fi
 
 # Clean up
-echo "Removing old zip and pyc files"
+echo "Removing old zip"
 rm -f "${ZIPNAME}"
-find . -name "*.pyc" -delete
 
 # Prompt user
 echo "[Check] web viewer source updated?"
@@ -49,25 +48,49 @@ if [ "${ret}" != "y" ]; then
   exit 1
 fi
 
-# Ensure DEBUG_MODE is off
-echo "Setting DEBUG_MODE = 0 in conf.py"
-sed -i 's/DEBUG_MODE = ./DEBUG_MODE = 0/' conf.py
-
 # Build the TypeScript viewer. The generated web/js/dist directory is ignored by
 # Git, so it must be built and added to the package explicitly.
 echo "Building web viewer"
 npm run build
 
-# Copy the current versions of tracked files instead of archiving HEAD. This
-# ensures that local, uncommitted edits (for example metadata.txt) are included.
+# Copy the current working tree without requiring a Git checkout. Python is a
+# plugin development prerequisite and gives us the same behavior on macOS and
+# Linux without relying on platform-specific sed or tar options.
 echo "Staging current working tree"
-mkdir -p "${STAGING_DIR}/${PLUGINNAME}"
-git ls-files -z | tar --null --files-from=- -cf - | tar -xf - -C "${STAGING_DIR}/${PLUGINNAME}"
+python3 - "${REPO_ROOT}" "${STAGING_DIR}/${PLUGINNAME}" "${ZIPNAME}" <<'PY'
+import shutil
+import sys
+from pathlib import Path
 
-mkdir -p "${STAGING_DIR}/${PLUGINNAME}/web/js"
-cp -R web/js/dist "${STAGING_DIR}/${PLUGINNAME}/web/js/"
+source = Path(sys.argv[1])
+target = Path(sys.argv[2])
+zipname = sys.argv[3]
+ignored_dirs = {
+    ".git", ".idea", ".venv", ".venv-pyqt5", ".venv-pyqt6", ".vscode",
+    ".env", ".env-pyqt5", ".env-pyqt6", "node_modules", "__pycache__",
+}
 
-echo "Creating ${ZIPNAME} from current tracked files"
+def ignore(directory, names):
+    directory = Path(directory)
+    ignored = set()
+    for name in names:
+        path = directory / name
+        if name in ignored_dirs or path == source / zipname:
+            ignored.add(name)
+        elif name.endswith((".pyc", ".pyo", ".log", ".zip")):
+            ignored.add(name)
+    return ignored
+
+shutil.copytree(source, target, ignore=ignore)
+
+conf = target / "conf.py"
+text = conf.read_text(encoding="utf-8")
+lines = ["DEBUG_MODE = 0" if line.startswith("DEBUG_MODE = ") else line
+         for line in text.splitlines()]
+conf.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+
+echo "Creating ${ZIPNAME} from current working tree"
 (cd "${STAGING_DIR}" && zip -qr "${REPO_ROOT}/${ZIPNAME}" "${PLUGINNAME}")
 
 echo "Created ${ZIPNAME}"

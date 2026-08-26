@@ -12,6 +12,13 @@ Documentation
   Online documentation: https://minorua.github.io/Qgis2threejs/docs/
 
 
+Requirements
+------------
+
+  This development version requires **QGIS 4.0 or newer**. It does not load on
+  QGIS 3.40 LTR.
+
+
 Dependencies
 ------------
 
