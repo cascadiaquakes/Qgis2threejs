@@ -121,7 +121,7 @@ def collectTestClasses(module):
 def runTest(wnd):
     filename = os.path.basename(QgsProject.instance().fileName())
 
-    if "testproject" not in filename:
+    if not filename.startswith("testproject"):
         QMessageBox.warning(wnd, "Test", 'Load one of "testproject?.qgs" and retry.')
         return
 
@@ -129,7 +129,7 @@ def runTest(wnd):
 
     # set view size
     webView = wnd.webView
-    if wnd.webViewMode == WebViewMode.SEPARATE:
+    if wnd.webViewMode in (WebViewMode.SEPARATE, WebViewMode.BROWSER):
         webView.socketServer.sendCommand(Command.RESIZE, {"width": WIDTH, "height": HEIGHT})
     else:
         viewSize = wnd.webView.size()

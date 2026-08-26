@@ -20,6 +20,7 @@ const CMD_LOAD_DATA = "data";
 const CMD_RELOAD = "reload";
 const CMD_DEV_TOOLS = "devtools";	// NOT USED
 const CMD_GPU_INFO = "gpuinfo";		// NOT USED
+const CMD_RESIZE = "resize";		// USED FOR TESTING
 
 const REQ_RUN_SCRIPT = "run";
 const REQ_SIZE = "size";
@@ -115,6 +116,9 @@ function handleMessage(raw: string) {
 				case CMD_RELOAD:
 					location.reload();
 					break;
+				case CMD_RESIZE:
+					window.open(window.location.href, "_blank", `width=${params.width},height=${params.height}`);
+					break;
 			}
 			break;
 
@@ -162,7 +166,7 @@ function connect() {
 	ws.addEventListener("close", () => {
 		console.warn("Connection to QGIS was closed.");
 		document.title = "[DISCONNECTED] " + document.title;
-		showMessageBar("Connection to Qgis2threejs was lost. Reopen the preview from Qgis2threejs if needed.", "closed");
+		(window as any).showMessageBar("Connection to Qgis2threejs was lost. Reopen the preview from Qgis2threejs if needed.", "closed");
 	});
 
 	ws.addEventListener("error", () => {

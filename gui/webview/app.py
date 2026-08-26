@@ -110,8 +110,8 @@ class WebView(Q3DWebEngineView):
 
         self.devToolsClosed.connect(self.notifyDevToolsClosed)
 
-    def setup(self, webViewMode=None, enabledAtStart=True):
-        super().setup(enabledAtStart=enabledAtStart)
+    def setup(self, webViewMode=None):
+        super().setup(webViewMode)
         self.socketClient.connect()
 
         self.activator = WindowActivator(self)
@@ -124,9 +124,6 @@ class WebView(Q3DWebEngineView):
 
             case Command.GPU_INFO:
                 self.showGPUInfo()
-
-            case Command.CLICK:
-                self.triggerTestClick(QPointF(params["x"], params["y"]))
 
     def requestReceived(self, id, method, params, payload):
         if method == Request.SIZE:
@@ -167,8 +164,10 @@ class Window(QWidget):
         self.webView = WebView(self, serverName)
         self.webView.socketClient.connected.connect(self.connected)
         self.webView.socketClient.commandReceived.connect(self.commandReceived)
-        self.webView.setup()
         layout.addWidget(self.webView)
+
+        self.webView.setup()
+        self.webView.startPreview()
 
     def moveEvent(self, event):
         if self.timer:
