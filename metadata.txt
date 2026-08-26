@@ -6,8 +6,8 @@ qgisMinimumVersion=4.0
 qgisMaximumVersion=4.99
 description=Qgis2threejs derivative with automatic UV mapping and textured-polygon additions
 about=This plugin is derived from the original Qgis2threejs plugin by Minoru Akagi. It retains Qgis2threejs's 3D map visualization, web publishing, and glTF export features while adding automatic UV mapping, texture-image support for polygons, and optional reversed UV orientation. The original project is available at https://github.com/minorua/Qgis2threejs.
-version=3.1.2
-author=Minoru Akagi (original Qgis2threejs); Loic Bachelot (UV mapping additions)
+version=3.2
+author=Minoru Akagi (original Qgis2threejs); Richard Styron and Loic Bachelot (UV mapping additions)
 email=akaginch@gmail.com
 
 # Optional items:
